@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "Holo.h"
+#include "HoloCompute.h"
 #include <dcomp.h>
 #include <dxgi1_6.h>
 #include <algorithm>
@@ -70,24 +71,29 @@ public:
             || FAILED(device_.As(&dxgi)) || FAILED(found.As(&one)) || FAILED(one->DuplicateOutput(device_.Get(), &dup_))) { Close(); return HoloRemap::NoCapture; }
         if (FAILED(dxgi->SetGPUThreadPriority(7))) dxgi->SetGPUThreadPriority(5);          // so a busy game doesn't hold up this small job
         dxgi->SetMaximumFrameLatency(1);
+        size_ = a.size;
+        wrong_ = drawn_ = 0;
+        fast_ = !noFast_ && quick_.Create(device_.Get(), context_.Get(), a.size, a.height, stop) && Attach(quick_.Composition(), quick_.Surface(), window);
+        if (fast_) return HoloRemap::Off;
+        quick_.Close();
+        target_.Reset(); visual_.Reset();
         const DXGI_SWAP_CHAIN_DESC1 s{ (UINT)a.size, (UINT)a.size, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, { 1, 0 }, DXGI_USAGE_RENDER_TARGET_OUTPUT, 2,
                                        DXGI_SCALING_STRETCH, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_ALPHA_MODE_PREMULTIPLIED, 0 };
         if (FAILED(factory->CreateSwapChainForComposition(device_.Get(), &s, nullptr, &chain_))
-            || FAILED(DCompositionCreateDevice(dxgi.Get(), IID_PPV_ARGS(&comp_))) || FAILED(comp_->CreateTargetForHwnd(window, TRUE, &target_))
-            || FAILED(comp_->CreateVisual(&visual_)) || FAILED(visual_->SetContent(chain_.Get())) || FAILED(target_->SetRoot(visual_.Get())) || FAILED(comp_->Commit())
+            || FAILED(DCompositionCreateDevice(dxgi.Get(), IID_PPV_ARGS(&comp_))) || !Attach(comp_.Get(), chain_.Get(), window)
             || !shader_.Create(device_.Get(), context_.Get(), stop) || !shader_.SetSize(a.size, a.height)) { Close(); return HoloRemap::NoCapture; }
-        size_ = a.size;
-        wrong_ = drawn_ = 0;
         return HoloRemap::Off;
     }
 
     bool Ready(const Area& a) const { return dup_ && a.size == size_ && Covers(a); }
 
-    // Waits a moment for the next picture and copies the patch out of it.
-    Result Take(const Area& a, bool any) {
+    // Waits a moment for the next picture and copies the patch out of it. The fast way also draws it already, because the picture has
+    // to be given back afterwards.
+    Result Take(const Area& a, const HoloLook& look, bool any, double& since) {
         DXGI_OUTDUPL_FRAME_INFO info{};
         ComPtr<IDXGIResource> res;
         const HRESULT hr = dup_->AcquireNextFrame(8, &info, &res);
+        since = Ms();
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) return Same;
         if (FAILED(hr)) { Close(); return Lost; }           // display mode changed, a UAC prompt, the lock screen ...
         ComPtr<ID3D11Texture2D> tex;
@@ -97,11 +103,20 @@ public:
         if (d.Format == DXGI_FORMAT_B8G8R8A8_UNORM) wrong_ = 0;
         else if (++wrong_ >= 5) { dup_->ReleaseFrame(); return Wrong; }       // one can happen, this many means it stays like that
         if (good && d.Format == DXGI_FORMAT_B8G8R8A8_UNORM && (info.LastPresentTime.QuadPart || any)) {
+            if (any) Forget();
             const UINT l = (UINT)(a.x - rc_.left), t = (UINT)(a.y - rc_.top);
             const D3D11_BOX box{ l, t, 0, l + a.size, t + a.size, 1 };
             if (info.LastPresentTime.QuadPart) {            // how long the picture before this one was up
                 gap_ = (info.LastPresentTime.QuadPart - when_) * perMs_;
                 when_ = info.LastPresentTime.QuadPart;
+            }
+            if (fast_) {
+                ready_ = quick_.Draw(res.Get(), (int)l, (int)t, look, Lead());
+                dup_->ReleaseFrame();
+                if (ready_) { broken_ = 0; return New; }
+                noFast_ = ++broken_ >= 2;       // the other way works on every card
+                Close();
+                return Lost;
             }
             context_->CopySubresourceRegion(shader_.Input(), 0, 0, 0, 0, tex.Get(), 0, &box);
             dup_->ReleaseFrame();
@@ -112,23 +127,37 @@ public:
     }
 
     bool Draw(const HoloLook& look) {
+        if (fast_) {
+            if (!ready_ && !quick_.Draw(nullptr, 0, 0, look, Lead())) { Close(); return false; }
+            ready_ = false;
+            ++drawn_;
+            return true;
+        }
         ComPtr<ID3D11Texture2D> back;
         ComPtr<ID3D11RenderTargetView> to;
         if (FAILED(chain_->GetBuffer(0, IID_PPV_ARGS(&back))) || FAILED(device_->CreateRenderTargetView(back.Get(), nullptr, &to))) { Close(); return false; }
-        // Ours is on the screen one refresh after the picture it was made from. After a pause there is no speed to go by.
-        if (gap_ > 70 || gap_ <= 0) shader_.Forget();
-        shader_.Draw(look, to.Get(), (float)std::clamp(refreshMs_ / std::max(gap_, 1.0), 0.0, 1.0));
+        shader_.Draw(look, to.Get(), Lead());
         if (FAILED(chain_->Present(0, 0))) { Close(); return false; }
         ++drawn_;
         return true;
     }
 
+    // Puts what was drawn on the screen. The slow way did that already.
+    bool Show() {
+        if (!fast_ || quick_.Show()) return true;
+        noFast_ = true;                         // this PC says it can do it but doesn't, so use the other way from now on
+        Close();
+        return false;
+    }
+
     // The graphics driver prepares its things during the first few pictures, which says nothing about the rest.
     bool Settled() const { return drawn_ > 8; }
-    bool GpuTime(double& ms) { return shader_.GpuTime(ms); }
+    bool GpuTime(double& ms) { return fast_ ? quick_.GpuTime(ms) : shader_.GpuTime(ms); }
+    bool Fast() const { return fast_; }
 
     // An empty picture, so the next aim doesn't start with what was left from this one.
     void Clear() {
+        if (fast_) { quick_.Clear(); return; }
         ComPtr<ID3D11Texture2D> back;
         ComPtr<ID3D11RenderTargetView> to;
         if (!chain_ || FAILED(chain_->GetBuffer(0, IID_PPV_ARGS(&back))) || FAILED(device_->CreateRenderTargetView(back.Get(), nullptr, &to))) return;
@@ -137,18 +166,29 @@ public:
         chain_->Present(0, 0);
     }
 
-    int Seen() { return shader_.Seen(); }
-    void Forget() { shader_.Forget(); }
+    int Seen() { return fast_ ? quick_.Seen() : shader_.Seen(); }
+    void Forget() { shader_.Forget(); quick_.Forget(); }
 
     void Close() {
         dup_.Reset(); target_.Reset(); visual_.Reset(); comp_.Reset(); chain_.Reset();
         shader_ = HoloShader();
+        quick_.Close();
+        fast_ = ready_ = false;
         if (context_) { context_->ClearState(); context_->Flush(); }
         context_.Reset(); device_.Reset();
         size_ = 0;
     }
 
 private:
+    bool Attach(IDCompositionDevice* comp, IUnknown* content, HWND window) {
+        return SUCCEEDED(comp->CreateTargetForHwnd(window, TRUE, target_.ReleaseAndGetAddressOf())) && SUCCEEDED(comp->CreateVisual(visual_.ReleaseAndGetAddressOf()))
+            && SUCCEEDED(visual_->SetContent(content)) && SUCCEEDED(target_->SetRoot(visual_.Get())) && SUCCEEDED(comp->Commit());
+    }
+    // Ours is on the screen one refresh after the picture it was made from. After a pause there is no speed to go by.
+    float Lead() {
+        if (gap_ > 70 || gap_ <= 0) Forget();
+        return (float)std::clamp(refreshMs_ / std::max(gap_, 1.0), 0.0, 1.0);
+    }
     bool Covers(const Area& a) const { return a.x >= rc_.left && a.y >= rc_.top && a.x + a.size <= rc_.right && a.y + a.size <= rc_.bottom; }
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> context_;
@@ -158,8 +198,10 @@ private:
     ComPtr<IDCompositionTarget> target_;
     ComPtr<IDCompositionVisual> visual_;
     HoloShader shader_;
+    HoloCompute quick_;                 // the fast way, if this Windows has it
+    bool fast_ = false, ready_ = false, noFast_ = false;     // ready_: Take drew it already
     RECT rc_{};
-    int size_ = 0, wrong_ = 0, drawn_ = 0;
+    int size_ = 0, wrong_ = 0, drawn_ = 0, broken_ = 0;
     LONGLONG when_ = 0;
     double gap_ = 0, refreshMs_ = 7;
     const double perMs_ = [] { LARGE_INTEGER q; QueryPerformanceFrequency(&q); return 1000.0 / q.QuadPart; }();
@@ -285,14 +327,13 @@ void HoloRemap::Run() {
         if (GetAsyncKeyState(VK_RBUTTON) & 0x8000) aimed = GetTickCount64();
         if (aimOnly && (!aimed || GetTickCount64() - aimed > 350)) { restForAim(); continue; }
 
-        const Screen::Result got = screen.Take(a, fresh);
+        double t0 = 0;                  // when the picture was there
+        const Screen::Result got = screen.Take(a, look, fresh, t0);
         if (got == Screen::Lost) { rest(Waiting, 100); continue; }
         if (got == Screen::Wrong) { problem_ = NoCapture; rest(NoCapture, 100); continue; }
         if (got == Screen::New && problem_ == NoCapture) problem_ = Off;
         // Nothing new. After a break the last picture is an old one, so wait for the next instead of showing that.
         if (got == Screen::Same && (fresh || look == drawn)) continue;
-        const double t0 = Ms();
-        if (fresh) screen.Forget();
         if (!screen.Draw(look)) { rest(Waiting, 100); continue; }
         drawn = look;
         fresh = false;
@@ -301,6 +342,7 @@ void HoloRemap::Run() {
         if (seen >= (int)(25.0 * a.size / 288)) lastSeen = now;
         // While aiming the patch is always there, so the old color doesn't flash up first. Otherwise only with a sight in view.
         const bool want = aimOnly || now - lastSeen < 250;
+        if (want && !screen.Show()) { rest(Waiting, 100); continue; }
         if (want && !shown) { ShowWindow(window, SW_SHOWNOACTIVATE); shown = true; onTop = 0; }
         if (!want) { if (shown) { screen.Clear(); ShowWindow(window, SW_HIDE); } shown = false; }
         if (shown && now - onTop > 1000) { onTop = now; SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
@@ -314,6 +356,7 @@ void HoloRemap::Run() {
         double gpu = 0;
         const bool timed = screen.GpuTime(gpu);
         if (!screen.Settled()) continue;
+        cost_.fast = screen.Fast();
         ++cost_.frames;
         cost_.cpuAverageMs += took;
         cost_.cpuWorstMs = std::max(cost_.cpuWorstMs, took);

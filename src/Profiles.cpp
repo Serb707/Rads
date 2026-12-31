@@ -191,6 +191,7 @@ static void Parse(Ini& f, AppConfig& cfg) {
     cfg.stretchRes = ReadInt(f, L"General", L"StretchRes", 1) != 0;
     cfg.lastPage = std::clamp(ReadInt(f, L"General", L"LastPage", 0), 0, 99);
     cfg.footsteps = std::clamp(ReadInt(f, L"Sound", L"Footsteps", 100), 0, 100);
+    cfg.quietOthers = ReadInt(f, L"Sound", L"QuietOthers", 0) != 0;
 
     const HotkeySettings hk;
     cfg.hotkeys.power     = ReadHotkey(f, L"Power", hk.power);
@@ -321,6 +322,7 @@ static std::wstring ToText(const AppConfig& cfg) {
 
     o += L"\r\n[Sound]\r\n";
     Line(o, L"Footsteps", std::to_wstring(cfg.footsteps));
+    Line(o, L"QuietOthers", cfg.quietOthers ? L"1" : L"0");
 
     o += L"\r\n[Hotkeys]\r\n";
     auto hotkey = [&](const std::wstring& name, const Hotkey& k) {

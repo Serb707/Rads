@@ -18,7 +18,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\make-engine.ps1
 if errorlevel 1 exit /b 1
 rc /nologo /fo build\app.res src\app.rc
 if errorlevel 1 exit /b 1
-cl /nologo /MP /O2 /EHsc /std:c++20 /W4 /utf-8 /MT /DUNICODE /D_UNICODE /Fobuild\ /Febuild\Rads.exe src\main.cpp src\ColorEngine.cpp src\Vibrance.cpp src\Profiles.cpp src\Overlay.cpp src\DisplayModes.cpp src\Rgb.cpp src\RgbEngine.cpp src\Bundle.cpp src\Fans.cpp src\Elevate.cpp src\Tweaks.cpp src\Bass.cpp src\Fps.cpp src\RustGfx.cpp src\Holo.cpp src\HoloShader.cpp src\Meter.cpp build\app.res /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED
+cl /nologo /MP /O2 /EHsc /std:c++20 /W4 /utf-8 /MT /DUNICODE /D_UNICODE /Fobuild\ /Febuild\Rads.exe src\main.cpp src\ColorEngine.cpp src\Vibrance.cpp src\Profiles.cpp src\Overlay.cpp src\DisplayModes.cpp src\Rgb.cpp src\RgbEngine.cpp src\Bundle.cpp src\Fans.cpp src\Elevate.cpp src\Tweaks.cpp src\Bass.cpp src\Fps.cpp src\RustGfx.cpp src\Holo.cpp src\HoloShader.cpp src\HoloCompute.cpp src\Quiet.cpp src\Meter.cpp build\app.res /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED
 if errorlevel 1 exit /b 1
 echo.
 echo Built build\Rads.exe

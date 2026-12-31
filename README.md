@@ -80,10 +80,13 @@ and the whole window works with the keyboard. It opens on the page you left.
     other RGB software is running.
 * **Rust**: **Change the holo** gives the holosight's reticle another color: black, white, pink, yellow, red, blue, cyan
   or green. Pick the same color as Rust's *Options ▸ Accessibility ▸ Holo Sight Colour* first. Needs borderless Rust.
-  * **Only the holo** (`Holo.cpp`, `HoloShader.cpp`): takes the finished picture of the middle of the screen from
+  * **Only the holo** (`Holo.cpp`, `HoloCompute.cpp`, `HoloShader.cpp`): takes the finished picture of the middle of the screen from
     Windows (Desktop Duplication), swaps the reticle's color pixel by pixel on the graphics card and shows that round
     patch in a click-through window on top. Only the reticle and a small margin are drawn, the rest of the patch is clear, because a copy of the scenery is always a frame late. The color goes where the reticle is moving to, and the margin grows when it moves in jerks. No shape is looked for. Things in the same strong color right
     behind the sight change too. Windows 10 2004 or newer, SDR only. Recordings keep Rust's own color.
+  * On Windows 11 the work runs on the graphics card's compute queue (`HoloCompute.cpp`), because a busy game holds up the normal one. Measured with
+    Rust open on an RX 7600: 95% of the pictures were done within 1.6 ms instead of 7.6. Elsewhere the normal queue is used (`HoloShader.cpp`).
+    Our picture is still one screen refresh behind the game, and Windows itself is slower when the card is full, so an FPS limit in Rust helps.
   * With that switch off, `ColorEngine::SetHolo` adds a matrix to the full-screen Windows color filter instead. Nothing
     is drawn or read then, but everything in the reticle's color changes.
   * Either runs only while Power is on and Rust (`rustclient.exe`) is in front, if you like only while the right mouse button is
@@ -100,6 +103,9 @@ and the whole window works with the keyboard. It opens on the page you left.
     Bass works in steps of 3 dB up to 21, because a higher number falls back to 6.
   * [Equalizer APO](https://sourceforge.net/projects/equalizerapo/), if it is attached to that output: filters in
     `SerbiaWare Bass.txt` with an include in `config.txt`. Off removes both. It only changes the tone, so quiet sounds don't come back faster after gunfire.
+  * **Turn music and other programs down** (`Quiet.cpp`, off by default): while Rust or a game with a config is in front and the footsteps are on, other
+    programs play at a quarter of their volume in Windows' mixer, except voice chats. The volumes from before are noted in
+    `Volumes before Rads.txt` and put back afterwards, also after a crash.
 * **Optimize**: Windows tweaks inspired by [WinUtil](https://github.com/ChrisTitusTech/winutil) (MIT).
   * **Speed** and **Look** are switches for gaming, privacy, taskbar and Explorer settings.
     The values that were there before are saved under `Software\SerbiaWare\Tweaks` in the registry,

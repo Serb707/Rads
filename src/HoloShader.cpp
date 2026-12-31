@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <string>
 #pragma comment(lib, "d3dcompiler.lib")
 
 namespace {
@@ -100,7 +101,7 @@ float4 where(float4 p : SV_Position) : SV_Target {
 // Two pixels: that middle in screen pixels, and how it moves: speed, and how far off a guess from the speed was lately.
 // That is let go of slowly, because recoil and shaking come in jerks.
 float4 pace(float4 p : SV_Position) : SV_Target {
-    float4 now = a.Load(int3(0, 0, 8)), last = b.Load(int3(0, 0, 0)), move = b.Load(int3(1, 0, 0));
+    float4 now = a.Load(int3(0, 0, LAST)), last = b.Load(int3(0, 0, 0)), move = b.Load(int3(1, 0, 0));
     bool have = now.a > 0.0002, both = have && known > 0 && last.a > 0;
     float2 at = have ? now.xy / now.a * size : 0;
     if (p.x < 1) return float4(at, 0, have ? 1 : 0);
@@ -186,31 +187,65 @@ float4 mix(float4 p : SV_Position) : SV_Target {
     return float4(o * show, show);
 })";
 
+// The same passes for the compute queue, plus two that find the middle of the marks and count the clear ones without mip levels.
+const char kCompute[] = R"(
+RWTexture2D<float4> o : register(u0);
+#define PASS(name, from) [numthreads(8, 8, 1)] void name(uint3 i : SV_DispatchThreadID) { o[i.xy] = from(float4(i.xy + 0.5, 0, 1)); }
+PASS(c_clean, clean)
+PASS(c_split, split)
+PASS(c_marks, marks)
+PASS(c_widen_x, widen_x)
+PASS(c_widen_y, widen_y)
+PASS(c_mix, mix)
+[numthreads(2, 1, 1)] void c_pace(uint3 i : SV_DispatchThreadID) { o[i.xy] = pace(float4(i.xy + 0.5, 0, 1)); }
+
+// One row each: the marked pixels' places and weight, and in z how many clearly are the line.
+[numthreads(64, 1, 1)] void c_rows(uint3 i : SV_DispatchThreadID) {
+    float4 sum = 0;
+    if (i.x >= (uint)size) return;
+    [loop] for (uint x = 0; x < (uint)size; ++x) {
+        float2 p = float2(x, i.x) + 0.5;
+        float s = inside(p), v = m.Load(int3(x, i.x, 0)).g * s;
+        if (v > 0 || s >= 1) sum += float4(p / size * v, s >= 1 && line_at(p) >= 0.9 ? 1 : 0, v);
+    }
+    o[uint2(0, i.x)] = sum;
+}
+[numthreads(1, 1, 1)] void c_place(uint3 i : SV_DispatchThreadID) {
+    float4 sum = 0;
+    [loop] for (uint y = 0; y < (uint)size; ++y) sum += a.Load(int3(0, y, 0));
+    o[uint2(0, 0)] = float4(sum.xy / (size * size), sum.z, sum.w / (size * size));
+}
+)";
+
 // The compiled shaders. They are the same for every graphics card, so once is enough for the whole program.
 enum Shader { Vs, Clean, Split, Count, Marks, Where, Pace, WidenX, WidenY, Mix, Shaders };
 const char* const kNames[Shaders] = { "vs", "clean", "split", "count", "marks", "where", "pace", "widen_x", "widen_y", "mix" };
+const char* const kPasses[HoloPasses] = { "c_clean", "c_split", "c_marks", "c_rows", "c_place", "c_pace", "c_widen_x", "c_widen_y", "c_mix" };
 struct Compiled {
     std::mutex lock;                                    // for the next three
     HANDLE thread = nullptr;
-    bool running = false, ok = false;
+    bool running = false, ok = false, computeOk = false;
     const HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    Microsoft::WRL::ComPtr<ID3DBlob> code[Shaders];     // only the thread touches these until ok
+    Microsoft::WRL::ComPtr<ID3DBlob> code[Shaders], compute[HoloPasses];     // only the thread touches these until ok
 };
 Compiled& Codes() { static Compiled* const c = new Compiled; return *c; }      // never deleted, the thread may still run at exit
 
 DWORD WINAPI CompileAll(void*) {
     Compiled& c = Codes();
-    bool ok = true;
+    const D3D_SHADER_MACRO mip[] = { { "LAST", "8" }, {} }, flat[] = { { "LAST", "0" }, {} };       // where the middle of the marks is kept
+    const std::string both = std::string(kCode) + kCompute;
+    bool ok = true, computeOk = true;
+    for (int i = 0; computeOk && i < HoloPasses; ++i)
+        computeOk = SUCCEEDED(D3DCompile(both.data(), both.size(), nullptr, flat, nullptr, kPasses[i], "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, c.compute[i].ReleaseAndGetAddressOf(), nullptr));
     for (int i = 0; ok && i < Shaders; ++i)
-        ok = SUCCEEDED(D3DCompile(kCode, sizeof(kCode) - 1, nullptr, nullptr, nullptr, kNames[i], i == Vs ? "vs_5_0" : "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, c.code[i].ReleaseAndGetAddressOf(), nullptr));
+        ok = SUCCEEDED(D3DCompile(kCode, sizeof(kCode) - 1, nullptr, mip, nullptr, kNames[i], i == Vs ? "vs_5_0" : "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, c.code[i].ReleaseAndGetAddressOf(), nullptr));
     std::lock_guard l(c.lock);
     c.ok = ok;
+    c.computeOk = computeOk;
     c.running = false;
     SetEvent(c.done);
     return 0;
 }
-
-struct Settings { float lean[3], scale, into[3], size, undo[3][4], faint, clear, full, pure, thick, known, lead, thin; };
 
 void Invert(const float (&m)[3][3], float (&out)[3][4]) {
     const double a = m[0][0], b = m[0][1], c = m[0][2], d = m[1][0], e = m[1][1], f = m[1][2], g = m[2][0], h = m[2][1], i = m[2][2];
@@ -219,6 +254,28 @@ void Invert(const float (&m)[3][3], float (&out)[3][4]) {
     for (int y = 0; y < 3; ++y) for (int x = 0; x < 3; ++x)
         out[y][x] = std::fabs(det) > 0.02 ? (float)(r[y][x] / det) : (x == y ? 1.0f : 0.0f);     // nearly gray can't be undone
 }
+}
+
+// Waits until everything is compiled. False if stop was set meanwhile.
+static bool WaitCompiled(HANDLE stop) {
+    HoloShader::Warm();
+    Compiled& c = Codes();
+    bool wait;
+    {
+        std::lock_guard l(c.lock);
+        wait = c.running;
+        if (wait) SetThreadPriority(c.thread, THREAD_PRIORITY_ABOVE_NORMAL);        // now somebody needs it
+    }
+    if (!wait) return true;
+    const HANDLE either[] = { c.done, stop };
+    return WaitForMultipleObjects(stop ? 2 : 1, either, FALSE, INFINITE) == WAIT_OBJECT_0;
+}
+
+ID3DBlob* HoloComputeCode(HoloPass pass, HANDLE stop) {
+    if (!WaitCompiled(stop)) return nullptr;
+    Compiled& c = Codes();
+    std::lock_guard l(c.lock);
+    return c.computeOk ? c.compute[pass].Get() : nullptr;
 }
 
 int HoloShader::SizeFor(int screenHeight) { return std::clamp(screenHeight / 5, 120, 720) & ~1; }
@@ -239,18 +296,8 @@ void HoloShader::Warm() {
 bool HoloShader::Create(ID3D11Device* device, ID3D11DeviceContext* context, HANDLE stop) {
     device_ = device;
     context_ = context;
-    Warm();
+    if (!WaitCompiled(stop)) return false;
     Compiled& c = Codes();
-    bool wait;
-    {
-        std::lock_guard l(c.lock);
-        wait = c.running;
-        if (wait) SetThreadPriority(c.thread, THREAD_PRIORITY_ABOVE_NORMAL);        // now somebody needs it
-    }
-    if (wait) {
-        const HANDLE either[] = { c.done, stop };
-        if (WaitForMultipleObjects(stop ? 2 : 1, either, FALSE, INFINITE) != WAIT_OBJECT_0) return false;
-    }
     {
         std::lock_guard l(c.lock);
         if (!c.ok) return false;
@@ -262,7 +309,7 @@ bool HoloShader::Create(ID3D11Device* device, ID3D11DeviceContext* context, HAND
     const D3D11_QUERY_DESC span{ D3D11_QUERY_TIMESTAMP_DISJOINT, 0 }, stamp{ D3D11_QUERY_TIMESTAMP, 0 };
     for (Clock& k : clocks_)                            // only for the numbers, so it doesn't matter if a card can't
         if (FAILED(device->CreateQuery(&span, &k.valid)) || FAILED(device->CreateQuery(&stamp, &k.from)) || FAILED(device->CreateQuery(&stamp, &k.to))) k = {};
-    const CD3D11_BUFFER_DESC b(sizeof(Settings), D3D11_BIND_CONSTANT_BUFFER);
+    const CD3D11_BUFFER_DESC b(sizeof(HoloNumbers), D3D11_BIND_CONSTANT_BUFFER);
     const D3D11_QUERY_DESC q{ D3D11_QUERY_OCCLUSION, 0 };
     return SUCCEEDED(device->CreateBuffer(&b, nullptr, &settings_)) && SUCCEEDED(device->CreateQuery(&q, &query_));
 }
@@ -288,24 +335,14 @@ bool HoloShader::SetSize(int size, int screenHeight) {
     return true;
 }
 
-void HoloShader::Pass(ID3D11PixelShader* ps, ID3D11RenderTargetView* to, std::initializer_list<ID3D11ShaderResourceView*> from) {
-    ID3D11ShaderResourceView* none[6] = {};
-    context_->PSSetShaderResources(0, 6, none);         // a layer can't be read while it is still the target
-    context_->OMSetRenderTargets(1, &to, nullptr);
-    context_->PSSetShaderResources(0, (UINT)from.size(), from.begin());
-    context_->PSSetShader(ps, nullptr, 0);
-    context_->Draw(3, 0);
-}
-
-void HoloShader::Draw(const HoloLook& look, ID3D11RenderTargetView* out, float lead) {
-    if (!size_) return;
+HoloNumbers HoloNumbersFor(const HoloLook& look, int size, float scale, bool known, float lead) {
     static const float leans[4][3] = { { 1, -0.5f, -0.5f }, { -0.5f, 1, -0.5f }, { -1, 0.5f, 0.5f }, { -0.7f, 0.05f, 0.65f } };
     const float k = std::clamp(look.strength, 0, 100) / 100.0f;
-    Settings s{};
+    HoloNumbers s{};
     std::memcpy(s.lean, leans[std::clamp(look.color, 0, 3)], sizeof(s.lean));
     for (int i = 0; i < 3; ++i) s.into[i] = ((look.rgb >> (16 - 8 * i)) & 255) / 255.0f;
-    s.scale = scale_;
-    s.size = (float)size_;
+    s.scale = scale;
+    s.size = (float)size;
     Invert(look.filter, s.undo);
     s.faint = 0.045f - 0.035f * k;
     s.clear = 0.34f - 0.20f * k;
@@ -327,10 +364,25 @@ void HoloShader::Draw(const HoloLook& look, ID3D11RenderTargetView* out, float l
     s.clear = std::min(s.clear, std::max(0.6f * lean, 0.04f));
     s.full = std::min(s.full, std::max(0.6f * lean, 0.05f));
     s.faint = std::min(s.faint, s.full * 0.25f);
-    s.thick = std::clamp(look.thick, -8, 16) / 2.0f * scale_;           // half on each side
+    s.thick = std::clamp(look.thick, -8, 16) / 2.0f * scale;           // half on each side
     s.thin = look.thick < 0 ? 1 + std::max(look.thick, -6) / 6.0f : 1.0f;
-    s.known = known_ ? 1.0f : 0.0f;
+    s.known = known ? 1.0f : 0.0f;
     s.lead = lead;
+    return s;
+}
+
+void HoloShader::Pass(ID3D11PixelShader* ps, ID3D11RenderTargetView* to, std::initializer_list<ID3D11ShaderResourceView*> from) {
+    ID3D11ShaderResourceView* none[6] = {};
+    context_->PSSetShaderResources(0, 6, none);         // a layer can't be read while it is still the target
+    context_->OMSetRenderTargets(1, &to, nullptr);
+    context_->PSSetShaderResources(0, (UINT)from.size(), from.begin());
+    context_->PSSetShader(ps, nullptr, 0);
+    context_->Draw(3, 0);
+}
+
+void HoloShader::Draw(const HoloLook& look, ID3D11RenderTargetView* out, float lead) {
+    if (!size_) return;
+    const HoloNumbers s = HoloNumbersFor(look, size_, scale_, known_, lead);
     // Every fourth picture is timed, if there is a clock whose last time was already read.
     Clock* clock = nullptr;
     if (drawn_++ % 4 == 0)

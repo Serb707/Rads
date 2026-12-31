@@ -1,5 +1,6 @@
 #pragma once
 #include <d3d11.h>
+#include <d3dcommon.h>
 #include <wrl/client.h>
 #include <initializer_list>
 
@@ -12,6 +13,14 @@ struct HoloLook {
     float filter[3][3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };    // Windows' color filter that is on right now
     bool operator==(const HoloLook&) const = default;
 };
+
+// What the shaders are told, in the layout of their cbuffer.
+struct HoloNumbers { float lean[3], scale, into[3], size, undo[3][4], faint, clear, full, pure, thick, known, lead, thin; };
+HoloNumbers HoloNumbersFor(const HoloLook& look, int size, float scale, bool known, float lead);
+
+// The same shaders for the compute queue, see HoloCompute. Null if they don't compile or stop was set while waiting for them.
+enum HoloPass { HoloClean, HoloSplit, HoloMarks, HoloRows, HoloPlace, HoloPace, HoloWidenX, HoloWidenY, HoloMix, HoloPasses };
+ID3DBlob* HoloComputeCode(HoloPass pass, HANDLE stop);
 
 // Remaps the holosight's color in a square picture, on the graphics card. Every pixel is taken apart into the scenery
 // and the reticle's light on top of it, and the light gets the new color. So soft edges stay soft, and a pixel without

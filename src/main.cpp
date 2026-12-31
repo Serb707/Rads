@@ -38,6 +38,7 @@ namespace Gdiplus { using std::min; using std::max; }
 #include "Rgb.h"
 #include "RgbEngine.h"
 #include "Bass.h"
+#include "Quiet.h"
 #include "Fps.h"
 #include "Holo.h"
 #include "Meter.h"
@@ -751,6 +752,15 @@ void OnFanStatus() {
     if (g.page == P_RGB && g.fanTab) InvalidateRect(g.hwnd, nullptr, FALSE);
 }
 
+// Other programs are only turned down while the footsteps are on and a game is in front: Rust, or one with a config.
+void UpdateQuiet() {
+    if (g.closing) return;
+    bool want = g.cfg.quietOthers && (RustFocused() || FindGame(g.cfg, g.fgExe) >= 0);
+    if (want && g.output.id.empty()) g.output = ReadSound();
+    want = want && g.output.now.mode == SOUND_STEPS;
+    if (want) QuietOthers(g.fgPid); else LoudAgain();
+}
+
 // Re-evaluate everything that depends on power state and the focused program.
 void Sync(bool force = false) {
     if (g.closing) return;
@@ -759,6 +769,7 @@ void Sync(bool force = false) {
     UpdateGameResolution();
     UpdateRgb();
     UpdateHolo();
+    UpdateQuiet();
 }
 
 void ScheduleSave() { SetTimer(g.hwnd, TIMER_SAVE, 700, nullptr); }
@@ -932,6 +943,7 @@ void ShutdownEngine() {
     g.overlay.Hide();
     g.fpsOverlay.Hide();
     g.holo.Stop();
+    LoudAgain(true);
     // The screen and the settings come first: when Windows shuts down, it gives a program only a few seconds.
     if (g.gameResActive) RestoreSavedMode(g.gameResDev);
     if (g.pending.active) RestoreSavedMode(g.pending.dev);
@@ -3259,6 +3271,7 @@ void ApplyBass(bool live) {
     if (code == BASS_DENIED) { AskForSound(g.sound); return; }
     g.jobResult = g.jobProblem = SoundProblem(code);
     if (g.dragSlider < 0 && !g.keySlide) RefreshBass();      // show what is really set now
+    UpdateQuiet();
     Redraw();
 }
 
@@ -3395,6 +3408,10 @@ void DrawBass(gp::Graphics& gr) {
         y += 28 + kControl + 18;
         Slider(gr, x0, x1, y, L"Cut rumble below", &b.cut, 50, 300, 200, std::to_wstring(b.cut) + L" Hz", 5, L"Higher removes more wind, engines and boom, so steps stand out. Lower keeps a fuller sound.");
         Text(gr, L"Start with your volume low, and turn this off for music and calls. The bars are estimates, your game may differ.", g.fSmall.get(), pal::muted, gp::RectF(x0 - 2, c.GetBottom() - 56, x1 - x0 + 4, 40), 0, true);
+        const gp::RectF q(kX0, c.GetBottom() + kGap, kX1 - kX0, 16 + kRow);
+        CardFrame(gr, q, nullptr);
+        Row(gr, gp::RectF(q.X + 8, q.Y + 8, q.Width - 16, kRow), L"Turn music and other programs down", L"While you play. Voice chat like Discord stays as it is", ROW_SWITCH, g.cfg.quietOthers,
+            [] { g.cfg.quietOthers = !g.cfg.quietOthers; UpdateQuiet(); Redraw(); ScheduleSave(); }, L"This sound makes music louder too, and that covers footsteps. The volumes come back when you leave the game.");
     } else {
         Dial(gr, c.X + kPad + lw / 2, top + 126, 104, L"Bass", &b.gain, max, o.Step(), L"Drag it, or use the mouse wheel.");
         static const wchar_t* names[] = { L"Light", L"Punch", L"Heavy", L"Max" };
@@ -4908,6 +4925,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         else if (wp == TIMER_POLL) {
             OnForeground();
+            static unsigned polls = 0;
+            if (++polls % 2 == 0) UpdateQuiet();             // programs that started meanwhile
             PollRgb();
             if (g.page == P_OPTIMIZE && g.job.empty() && UiVisible() && GetTickCount64() - g.optChecked > 4000) { RefreshOptimize(); Redraw(); }
             if (g.page == P_BASS && g.dragSlider < 0 && !g.keySlide && !g.bassLater && UiVisible() && GetTickCount64() - g.bassChecked > 4000) { RefreshBass(); Redraw(); }
@@ -5059,6 +5078,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
         SaveNow();
     }
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);     // the sound settings need it
+    SetQuietDir(ConfigDir());
     SetSoundDir(ConfigDir());                                // the user's own sound values are kept there until they are put back
     UpdateOldBass();
     g.sound.strength = g.cfg.footsteps;

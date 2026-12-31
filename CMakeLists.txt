@@ -21,6 +21,8 @@ add_executable(Rads WIN32
     src/Bass.cpp
     src/Holo.cpp
     src/HoloShader.cpp
+    src/HoloCompute.cpp
+    src/Quiet.cpp
     src/Meter.cpp
     src/Fps.cpp
     src/RustGfx.cpp

@@ -36,10 +36,12 @@ GOOD TO KNOW
   the holo" paints over just the reticle, on top of the game. Thickness makes its lines thinner or thicker.
   With that switch off, the color changes on the whole screen instead. Nothing is injected into
   the game. Needs borderless Rust, and HDR off for "Only the holo". Rust's makers haven't
-  approved it: using it online is your own call.
+  approved it: using it online is your own call. Does it lag? Limit your FPS in Rust, so the graphics
+  card isn't completely busy.
 * Sound: Footsteps & headshots makes quiet sounds much louder and holds gunfire back. Start with your
   volume low, and turn it off for music and calls. Bass boost is for music: it hides footsteps. On
   Windows 11 there is nothing to install. Both stay on when this app is closed; choose Off to stop. They follow you when you switch to another headset.
+  "Turn music and other programs down" keeps Spotify and others from covering footsteps while you play.
 * Optimize tab: Windows tweaks that can each be switched off again, and a guide to Windhawk, a separate
   free program with mods for the taskbar, Start menu and more.
 * Settings, Look: three themes, and switches for the animations and the startup sound (a Geiger

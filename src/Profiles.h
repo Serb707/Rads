@@ -148,6 +148,7 @@ struct AppConfig {
     bool leftApplied = false;          // colors were still applied when the app last exited
     HotkeySettings hotkeys;
     int footsteps = 100;               // Sound page: strength of "Footsteps & headshots", 0..100. 100 = the full effect
+    bool quietOthers = false;          // Sound page: turn other programs down while a game is in front, see Quiet.h
     int lastPage = 0;                  // the page that was open; check it against P_COUNT
     std::map<std::wstring, std::wstring> recovery;   // what to put back after a crash (ramp, vibrance, resolution); empty = nothing
     std::wstring monitor;             // empty = all displays, else e.g. L"\\\\.\\DISPLAY1"
