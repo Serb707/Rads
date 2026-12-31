@@ -9,6 +9,41 @@ color profiles, a crosshair overlay, per-game configs and resolution switching.
 `build.bat` builds `build\Rads.exe`. `package.bat` builds and copies the exe to the project
 folder, the Desktop and a shareable zip.
 
+## Is it safe?
+
+Rads isn't malware, and you don't have to take our word for it: all of its own source code is in this repository, and `build.bat`
+builds the app from it.
+
+**What Rads doesn't do**
+
+* It doesn't inject anything into games, and doesn't read or change their memory.
+* It has no ads, accounts or tracking, and sends no data over the internet. Its only network connection is to its lights program on
+  your own PC (127.0.0.1). It opens a website only when you press a button for one.
+* The holo color reads the middle of the screen while it runs. Those pictures are never saved or sent.
+
+**Why Windows or an antivirus may still warn you**
+
+* **"Windows protected your PC"**: Rads isn't signed. A signing certificate costs money, and Windows warns about new unsigned programs.
+* **One file with programs inside**: `Rads.exe` contains the [OpenRGB](https://openrgb.org) server for lights and a helper for fans, and
+  unpacks them when you use those pages. Malware sometimes packs files too, so scanners can be suspicious of it.
+* **Administrator permission**: only asked for by things that need it, like fan control, the FPS counter and some tweaks. You can say no.
+* **A hardware driver**: fan control installs [PawnIO](https://pawnio.eu), a signed open-source driver. You never need it if you
+  don't use fan control. Some anti-cheats object to drivers like this.
+* **Windows settings**: starting with Windows and the tweaks change the registry. You choose each one, and the tweaks save the old
+  values so you can undo them.
+
+**Check it yourself**
+
+Each release lists the SHA-256 of its files. Compare it with your download:
+
+```powershell
+Get-FileHash .\Rads.exe
+```
+
+Then search for that SHA-256 on [VirusTotal](https://www.virustotal.com), or upload the file there. No scan can prove that a program is
+safe, and a single warning doesn't prove that it isn't, so look at what the warning says.
+
+Rads isn't approved by any game or anti-cheat maker. Using it online is your own decision.
 ## Color adjustments
 
 | Setting | How it is applied | Works in exclusive fullscreen? |
