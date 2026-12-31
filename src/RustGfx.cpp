@@ -72,16 +72,28 @@ bool Read(const std::wstring& path, std::string& out) {
     return ok;
 }
 
-bool Write(const std::wstring& path, const std::string& data) {
+// With `running` it looks for Rust just before the file is replaced, and leaves the file alone if Rust is open.
+bool Write(const std::wstring& path, const std::string& data, bool* running = nullptr) {
     const std::wstring tmp = path + L".swtmp";
     HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD n = 0;
     const bool ok = WriteFile(h, data.data(), (DWORD)data.size(), &n, nullptr) && n == data.size() && FlushFileBuffers(h);
     CloseHandle(h);
-    if (ok && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+    if (ok && running) *running = RustRunning();
+    if (ok && !(running && *running) && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
     DeleteFileW(tmp.c_str());
     return false;
+}
+
+// Keeps the whole file as it was before the last three changes, newest first.
+bool KeepCopy(const std::string& text) {
+    const std::wstring base = ConfigDir() + L"\\rust-client-";
+    const std::wstring fresh = base + L"new.cfg", one = base + L"1.cfg", two = base + L"2.cfg", three = base + L"3.cfg";
+    if (!Write(fresh, text)) return false;
+    MoveFileExW(two.c_str(), three.c_str(), MOVEFILE_REPLACE_EXISTING);
+    MoveFileExW(one.c_str(), two.c_str(), MOVEFILE_REPLACE_EXISTING);
+    return MoveFileExW(fresh.c_str(), one.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
 }
 
 // Where the value of a `name "value"` line is. False: the file doesn't have it.
@@ -130,10 +142,11 @@ bool SameValue(const std::string& a, const std::string& b) {
 
 bool RustRunning() {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return false;
+    if (snap == INVALID_HANDLE_VALUE) return true;        // can't tell: better to wait than to lose the change
     PROCESSENTRY32W p{ sizeof(p) };
-    bool found = false;
-    for (BOOL ok = Process32FirstW(snap, &p); ok && !found; ok = Process32NextW(snap, &p))
+    BOOL ok = Process32FirstW(snap, &p);
+    bool found = !ok;
+    for (; ok && !found; ok = Process32NextW(snap, &p))
         found = _wcsicmp(p.szExeFile, L"RustClient.exe") == 0;
     CloseHandle(snap);
     return found;
@@ -154,12 +167,19 @@ std::wstring RustConfigPath() {
             wchar_t w[MAX_PATH];
             if (MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w, MAX_PATH)) roots.push_back(w);
         }
+    // Only the install Steam knows about counts. A folder left behind in an old library is used when there is no such install.
+    auto exists = [](const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; };
+    std::wstring leftover;
+    bool installed = false;
     for (std::wstring r : roots) {
         std::replace(r.begin(), r.end(), L'/', L'\\');
-        r += L"\\steamapps\\common\\Rust\\cfg\\client.cfg";
-        if (GetFileAttributesW(r.c_str()) != INVALID_FILE_ATTRIBUTES) return r;
+        const std::wstring cfg = r + L"\\steamapps\\common\\Rust\\cfg\\client.cfg";
+        const bool here = exists(r + L"\\steamapps\\appmanifest_252490.acf"), found = exists(cfg);
+        if (here && found) return cfg;
+        installed = installed || here;
+        if (found && leftover.empty()) leftover = cfg;
     }
-    return {};
+    return installed ? std::wstring() : leftover;
 }
 
 int RustGraphicsApply(int level, int scale) {
@@ -170,19 +190,28 @@ int RustGraphicsApply(int level, int scale) {
     if (!Read(path, text) || text.empty()) return GFX_FAILED;
     const bool saved = Read(BackupPath(), own) && !own.empty();
     size_t at = 0, len = 0;
-    if (!saved) {
-        if (level <= 0) return GFX_OK;                    // never changed
-        for (const Setting& s : kSettings) if (Find(text, s.name, at, len)) own += std::string(s.name) + " \"" + text.substr(at, len) + "\"\r\n";
-        if (Find(text, kScale, at, len)) own += std::string(kScale) + " \"" + text.substr(at, len) + "\"\r\n";
+    if (!saved && level <= 0) return GFX_OK;              // never changed
+    if (level > 0) {                                      // the player's values, also for settings a newer Rads added
+        const size_t before = own.size();
+        auto keep = [&](const char* name) {
+            if (!Find(own, name, at, len) && Find(text, name, at, len)) own += std::string(name) + " \"" + text.substr(at, len) + "\"\r\n";
+        };
+        for (const Setting& s : kSettings) keep(s.name);
+        keep(kScale);
         CreateDirectoryW(ConfigDir().c_str(), nullptr);
-        if (own.empty() || !Write(BackupPath(), own)) return GFX_FAILED;
+        if (own.empty() || (own.size() != before && !Write(BackupPath(), own))) return GFX_FAILED;
     }
+    const std::string original = text;
     auto set = [&](const std::string& name, const std::string& value) { if (Find(text, name, at, len)) text.replace(at, len, value); };
     // Back to the player's own values first: a lighter level must undo what a heavier one did.
     for (const Setting& s : kSettings) if (Find(own, s.name, at, len)) set(s.name, own.substr(at, len));
     if (Find(own, kScale, at, len)) set(kScale, own.substr(at, len));
     if (level > 0) for (const auto& [name, value] : Values(std::min(level, 3), scale, own)) set(name, value);
-    if (!Write(path, text)) return GFX_FAILED;
+    if (text != original) {
+        bool running = false;
+        if (!KeepCopy(original)) return GFX_FAILED;
+        if (!Write(path, text, &running)) return running ? GFX_RUNNING : GFX_FAILED;
+    }
     if (level <= 0) DeleteFileW(BackupPath().c_str());
     return GFX_OK;
 }
