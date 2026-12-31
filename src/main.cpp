@@ -82,8 +82,8 @@ enum : int {
     IDM_EXIT = 1000, IDM_TRAY_OPEN, IDM_TRAY_ENABLED, IDM_AUTOSWITCH, IDM_CROSSHAIR, IDM_FPS,
     IDM_TRAY_PROFILE0 = 1100,
 };
-enum : UINT { WM_APP_TRAY = WM_APP + 1, WM_APP_FG, WM_APP_SHOW, WM_APP_RGB, WM_APP_FANS, WM_APP_JOB, WM_APP_EDITS };
-enum : UINT_PTR { TIMER_SAVE = 1, TIMER_KEEPALIVE, TIMER_POLL, TIMER_ANIM, TIMER_RES, TIMER_FPS, TIMER_AIM, TIMER_TIP };
+enum : UINT { WM_APP_TRAY = WM_APP + 1, WM_APP_FG, WM_APP_SHOW, WM_APP_RGB, WM_APP_FANS, WM_APP_JOB, WM_APP_EDITS, WM_APP_SOUND };
+enum : UINT_PTR { TIMER_SAVE = 1, TIMER_KEEPALIVE, TIMER_POLL, TIMER_ANIM, TIMER_RES, TIMER_FPS, TIMER_AIM, TIMER_TIP, TIMER_CROSS };
 enum : int { HK_TOGGLE = 1, HK_CROSS = 2, HK_FPS = 3, HK_PROFILE1 = 11 };
 
 // The colors of the current theme, see Themes.h
@@ -252,7 +252,8 @@ struct Globals {
     bool resNoticeBad = false;
     struct { bool active = false; std::wstring dev; DisplayMode mode{}; ULONGLONG deadline = 0; } pending;
     bool gameResActive = false;
-    std::wstring gameResDev;
+    std::wstring gameResDev, gameResTried;            // tried: the game and mode of the last attempt, so a refused one isn't repeated
+    ULONGLONG gameResRetry = 0;                       // when to try again to put the old resolution back
 
     std::wstring fgExe, lastExternalExe, overrideExe;
     int overrideProfile = -1;
@@ -261,6 +262,14 @@ struct Globals {
     ColorSettings appliedSettings;
     std::wstring appliedMonitor;
     std::wstring message;
+    std::wstring saveError, notice;                   // the settings couldn't be saved; something to say when the window opens
+    std::wstring jobProblem;                          // the last jobResult that was bad news
+    bool hdr = false;                                 // of the display the colors are for
+    bool crossAim = false;                            // the crosshair is hidden because the right mouse button is down
+    int hotkeyEdit = -1;                              // the hotkey that waits for its new keys, see kHotkeys
+    unsigned hotkeysTaken = 0;                        // one bit for each that another program has
+    std::wstring hotkeyHint;
+    bool trayMissing = false;
 
     NOTIFYICONDATAW nid{};
     HICON iconBig{}, iconSmall{};
@@ -419,7 +428,7 @@ void TrayAdd() {
     g.nid.uCallbackMessage = WM_APP_TRAY;
     g.nid.hIcon = g.iconSmall;
     wcscpy_s(g.nid.szTip, kAppName);
-    Shell_NotifyIconW(NIM_ADD, &g.nid);
+    g.trayMissing = !Shell_NotifyIconW(NIM_ADD, &g.nid) && !Shell_NotifyIconW(NIM_MODIFY, &g.nid);      // Windows may still be starting: the timer tries again
 }
 
 void TrayTip(const std::wstring& text) {
@@ -451,13 +460,50 @@ void StopIntro() {
 }
 void ShowMain(bool opening = true) {
     if (!IsWindowVisible(g.hwnd)) {                          // the opening plays every time, also from the tray; a click skips it
-        if (opening && g.cfg.animations) PlayIntro();
+        if (opening && g.cfg.animations && g.notice.empty()) PlayIntro();
         StartPage(false);
         ShowEdits();
         Redraw();
     }
     ShowWindow(g.hwnd, IsIconic(g.hwnd) ? SW_RESTORE : SW_SHOW);
     SetForegroundWindow(g.hwnd);
+    if (!g.notice.empty()) { Tell(L"About your settings", g.notice); g.notice.clear(); }
+}
+
+// ------------------------------------------------------------- saving ----
+
+// A problem shows up at the bottom of the page until saving works again.
+void SaveNow() {
+    std::wstring error;
+    if (SaveConfig(g.cfg, &error)) error.clear();
+    else if (error.empty()) error = L"Your settings could not be saved.";
+    if (error == g.saveError) return;
+    g.saveError = error;
+    Redraw();
+}
+
+// Keeps a note of what the screen was like before Rads, so it can also be put back after a crash.
+void NoteOriginals() {
+    std::map<std::wstring, std::wstring> r;
+    int i = 0;
+    if (const auto colors = g.engine.SaveOriginals(); colors.size() > 1)        // the first line only names the format
+        for (const auto& s : colors) r[L"Original" + std::to_wstring(i++)] = s;
+    i = 0;
+    for (const auto& s : SaveOriginalModes()) r[L"Mode" + std::to_wstring(i++)] = s;
+    g.cfg.recovery = std::move(r);
+}
+void KeepOriginals() {
+    const auto before = g.cfg.recovery;
+    NoteOriginals();
+    if (g.cfg.recovery != before) SaveNow();
+}
+std::vector<std::wstring> KeptOriginals(const std::wstring& kind) {
+    std::vector<std::wstring> v;
+    for (int i = 0;; ++i) {
+        const auto it = g.cfg.recovery.find(kind + std::to_wstring(i));
+        if (it == g.cfg.recovery.end()) return v;
+        v.push_back(it->second);
+    }
 }
 
 // ------------------------------------------------------- core behaviour ----
@@ -497,13 +543,14 @@ void ApplyCurrent(bool force = false) {
     const ColorSettings& s = p >= 0 ? g.cfg.profiles[(size_t)p].s : neutral;
     if (!force && p == g.appliedProfile && s == g.appliedSettings && g.cfg.monitor == g.appliedMonitor) return;
 
-    if (force) g.engine.Invalidate();
+    if (force) { g.engine.Invalidate(); g.hdr = IsHdrOn(TargetDevice(g.cfg.monitor)); }
     if (p < 0) {
         g.engine.Restore();
         g.message.clear();
     } else {
         ColorEngine::Result r = g.engine.Apply(s, g.cfg.monitor);
-        if (!r.gammaOk)       g.message = L"Windows limits how strong these colors can be. Settings, Fix colors lifts the limit.";
+        if (g.hdr)            g.message = L"HDR is on, so Windows may ignore some of these colors. Turn HDR off to get all of them.";
+        else if (!r.gammaOk)  g.message = L"Windows limits how strong these colors can be. Settings, Fix colors lifts the limit.";
         else if (!r.filterOk) g.message = L"Saturation and hue filter unavailable on this system";
         else                  g.message.clear();
     }
@@ -511,6 +558,7 @@ void ApplyCurrent(bool force = false) {
     g.appliedSettings = s;
     g.appliedMonitor = g.cfg.monitor;
     UpdateStatus();
+    KeepOriginals();
 }
 
 bool CrosshairWanted() {
@@ -519,20 +567,22 @@ bool CrosshairWanted() {
     if (gi >= 0 && g.cfg.games[(size_t)gi].crosshair == 1) return true;
     if (gi >= 0 && g.cfg.games[(size_t)gi].crosshair == 2) return false;
     if (!g.cfg.crosshair.enabled) return false;
-    if (g.cfg.crosshair.onlyInGames && gi < 0) return false;
+    if (g.cfg.crosshair.onlyInGames && FindGame(g.cfg, g.fgExe) < 0) return false;       // also while game configs are paused
     return true;
 }
 
 bool RustFocused() { return g.fgExe == L"rustclient.exe" || g.fgExe == L"rust.exe"; }
 
+bool AimHeld() { return (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0; }
+
 void UpdateCrosshair() {
-    if (CrosshairWanted()) {
-        RECT mon{};
-        MonitorRectForDevice(TargetDevice(g.cfg.monitor), mon);
-        g.overlay.Show(g.cfg.crosshair, mon);
-    } else {
-        g.overlay.Hide();
-    }
+    const bool want = CrosshairWanted(), front = GetForegroundWindow() == g.fgWnd;
+    const bool aim = want && front && g.cfg.crosshair.hideOnAim;       // over Rads itself it stays, to see what you change
+    if (aim) SetTimer(g.hwnd, TIMER_CROSS, USER_TIMER_MINIMUM, nullptr); else KillTimer(g.hwnd, TIMER_CROSS);
+    g.crossAim = aim && AimHeld();
+    RECT area{};
+    if (want && !g.crossAim && OverlayArea(front && FindGame(g.cfg, g.fgExe) >= 0 ? g.fgWnd : nullptr, g.cfg.monitor, area)) g.overlay.Show(g.cfg.crosshair, area);
+    else g.overlay.Hide();
 }
 
 const struct { const wchar_t* name; unsigned rgb; } kHoloTargets[] = { { L"Black", 0x000000 }, { L"White", 0xFFFFFF }, { L"Pink", 0xFF3CF0 }, { L"Yellow", 0xFFE81E },
@@ -542,11 +592,11 @@ const struct { const wchar_t* name; unsigned rgb; } kHoloTargets[] = { { L"Black
 // Usually only the holo changes (HoloRemap); "whole screen" is Windows' own color filter.
 void UpdateHolo() {
     const HoloSettings& h = g.cfg.holo;
-    const bool on = h.enabled && RustFocused() && GetForegroundWindow() == g.fgWnd;
+    const bool on = g.cfg.enabled && h.enabled && RustFocused() && GetForegroundWindow() == g.fgWnd;
     if (on && h.aimOnly && h.wholeScreen) SetTimer(g.hwnd, TIMER_AIM, USER_TIMER_MINIMUM, nullptr); else KillTimer(g.hwnd, TIMER_AIM);
-    const bool use = on && h.wholeScreen && (!h.aimOnly || (GetAsyncKeyState(VK_RBUTTON) & 0x8000));
+    const bool use = on && h.wholeScreen && (!h.aimOnly || AimHeld());
     g.holoFailed = !g.engine.SetHolo(use ? h.color : -1, h.target, h.strength);
-    if (h.enabled && !h.wholeScreen && RustFocused() && IsWindow(g.fgWnd)) {
+    if (g.cfg.enabled && h.enabled && !h.wholeScreen && RustFocused() && IsWindow(g.fgWnd)) {
         HoloLook look;
         look.color = h.color;
         look.rgb = kHoloTargets[h.target].rgb;
@@ -558,6 +608,16 @@ void UpdateHolo() {
         g.holo.Stop();
     }
 }
+
+// What the Rust page says about it. It is looked at when Rust isn't in front, so the last problem counts too.
+int HoloState() {
+    const HoloSettings& h = g.cfg.holo;
+    if (!h.enabled || h.wholeScreen) return HoloRemap::Off;
+    const int now = g.holo.Now();
+    return now <= HoloRemap::Waiting && g.holo.Problem() != HoloRemap::Off ? g.holo.Problem() : now;
+}
+
+// The resolution of the game in front. Each one is tried once, so a screen that refuses it doesn't flicker every second.
 void UpdateGameResolution() {
     if (g.pending.active) return;
     const int gi = g.cfg.enabled ? ActiveGame() : -1;
@@ -568,18 +628,29 @@ void UpdateGameResolution() {
         const GameConfig& gc = g.cfg.games[(size_t)gi];
         if (gc.resW > 0 && gc.resH > 0) has = FindBestMode(dev, gc.resW, gc.resH, gc.resHz, want);
     }
-    if (has) {
-        DisplayMode cur{};
-        CurrentMode(dev, cur);
-        const bool same = cur.w == want.w && cur.h == want.h && (want.hz == 0 || cur.hz == want.hz);
-        if (!same && SetModeTemporary(dev, want)) {
-            g.gameResActive = true;
-            g.gameResDev = dev;
+    if (g.gameResActive && (!has || dev != g.gameResDev)) {
+        if (GetTickCount64() < g.gameResRetry) return;
+        g.gameResActive = !RestoreSavedMode(g.gameResDev);
+        KeepOriginals();
+        if (g.gameResActive) {
+            g.gameResRetry = GetTickCount64() + 10000;
+            g.resNotice = L"Windows didn't go back to your own resolution yet. Rads keeps trying.";
+            g.resNoticeBad = true;
+            return;
         }
-    } else if (g.gameResActive) {
-        RestoreSavedMode(g.gameResDev);
-        g.gameResActive = false;
     }
+    if (!has) { g.gameResTried.clear(); return; }
+    const std::wstring key = g.fgExe + L"|" + dev + L"|" + std::to_wstring(want.w) + L"|" + std::to_wstring(want.h) + L"|" + std::to_wstring(want.hz);
+    if (key == g.gameResTried) return;
+    g.gameResTried = key;
+    DisplayMode cur{};
+    CurrentMode(dev, cur);
+    const bool same = cur.w == want.w && cur.h == want.h && (want.hz == 0 || cur.hz == want.hz);
+    if (!same && SetModeTemporary(dev, want)) {
+        g.gameResActive = true;
+        g.gameResDev = dev;
+    }
+    KeepOriginals();
 }
 
 // ---------------------------------------------------------------- RGB ----
@@ -630,7 +701,7 @@ void PollRgb() {
 
 // Starts the engine again, which makes it look for lights from scratch.
 void RestartRgbEngine() {
-    g.rgbEngine.Stop();
+    g.rgbEngine.StopAsync();
     g.rgbStarts = 1;
     g.rgbEngine.Start();
     InvalidateRect(g.hwnd, nullptr, FALSE);
@@ -647,7 +718,7 @@ void ToggleFans() {
     const FanStatus::State s = g.fanStatus.state;
     g.fanRefused.clear();
     if (s == FanStatus::Running || s == FanStatus::Installing || s == FanStatus::Starting) {
-        g.fans.Stop();
+        g.fans.StopAsync();
     } else {
         SendFans();
         g.fans.Start(g.hwnd, [] { PostMessageW(g.hwnd, WM_APP_FANS, 0, 0); });
@@ -682,6 +753,103 @@ void Sync(bool force = false) {
 
 void ScheduleSave() { SetTimer(g.hwnd, TIMER_SAVE, 700, nullptr); }
 
+// ------------------------------------------------------------ hotkeys ----
+
+const struct { const wchar_t *name, *text; Hotkey HotkeySettings::*key; int id, count; } kHotkeys[] = {
+    { L"Power", L"Turns everything on or off", &HotkeySettings::power, HK_TOGGLE, 1 },
+    { L"Crosshair", L"Shows or hides it", &HotkeySettings::crosshair, HK_CROSS, 1 },
+    { L"FPS counter", L"Shows or hides it", &HotkeySettings::fps, HK_FPS, 1 },
+    { L"Color profiles", L"Each number picks one of the first nine", &HotkeySettings::profiles, HK_PROFILE1, 9 },
+};
+constexpr int kHotkeyCount = (int)std::size(kHotkeys);
+
+std::wstring KeyName(unsigned vk) {
+    if ((vk >= '0' && vk <= '9') || (vk >= 'A' && vk <= 'Z')) return std::wstring(1, (wchar_t)vk);
+    if (vk >= VK_F1 && vk <= VK_F24) return L"F" + std::to_wstring(vk - VK_F1 + 1);
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return L"Num " + std::to_wstring(vk - VK_NUMPAD0);
+    if (vk == VK_PAUSE) return L"Pause";
+    const bool extended = (vk >= VK_PRIOR && vk <= VK_DELETE) || vk == VK_DIVIDE;          // these share their number with the number pad
+    wchar_t b[64] = L"";
+    GetKeyNameTextW((LONG)(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) << 16 | (extended ? 1u << 24 : 0u)), b, 64);
+    return *b ? std::wstring(b) : L"Key " + std::to_wstring(vk);
+}
+
+std::wstring HotkeyText(const Hotkey& k, int count = 1) {
+    if (!k.key) return L"Off";
+    std::wstring s;
+    if (k.mods & MOD_CONTROL) s += L"Ctrl+";
+    if (k.mods & MOD_ALT) s += L"Alt+";
+    if (k.mods & MOD_SHIFT) s += L"Shift+";
+    if (k.mods & MOD_WIN) s += L"Win+";
+    s += KeyName(k.key);
+    return count > 1 ? s + L" to " + KeyName(k.key + count - 1) : s;
+}
+std::wstring HotkeyText(int i) { return HotkeyText(g.cfg.hotkeys.*kHotkeys[i].key, kHotkeys[i].count); }
+
+// A tooltip that names a hotkey. The text stays at its place in memory until the hotkey changes.
+const wchar_t* HotkeyTip(int i, const wchar_t* does, const wchar_t* rest = L"") {
+    static std::wstring tips[kHotkeyCount];
+    const std::wstring t = (g.cfg.hotkeys.*kHotkeys[i].key).key ? HotkeyText(i) + does + rest : rest;
+    if (tips[i] != t) tips[i] = t;
+    return tips[i].empty() ? nullptr : tips[i].c_str();
+}
+
+void ReleaseHotkeys() {
+    for (const auto& h : kHotkeys) for (int n = 0; n < h.count; ++n) UnregisterHotKey(g.hwnd, h.id + n);
+}
+void RegisterHotkeys() {
+    ReleaseHotkeys();
+    g.hotkeysTaken = 0;
+    for (int i = 0; i < kHotkeyCount; ++i) {
+        const Hotkey& k = g.cfg.hotkeys.*kHotkeys[i].key;
+        for (int n = 0; k.key && n < kHotkeys[i].count; ++n)
+            if (!RegisterHotKey(g.hwnd, kHotkeys[i].id + n, k.mods | MOD_NOREPEAT, k.key + n)) g.hotkeysTaken |= 1u << i;
+    }
+}
+
+void StopHotkeyEdit() {
+    if (g.hotkeyEdit < 0) return;
+    g.hotkeyEdit = -1;
+    g.hotkeyHint.clear();
+    RegisterHotkeys();
+    Redraw();
+}
+void EditHotkey(int i) {
+    g.hotkeyEdit = i;
+    g.hotkeyHint.clear();
+    g.jobResult.clear();
+    ReleaseHotkeys();                                        // so Rads' own ones reach the window
+    Redraw();
+}
+
+// A key while a hotkey waits for its new keys. Nothing else reacts to it.
+void CaptureHotkey(unsigned vk) {
+    if (vk == VK_CONTROL || vk == VK_MENU || vk == VK_SHIFT || vk == VK_LWIN || vk == VK_RWIN || vk == VK_CAPITAL || vk == VK_NUMLOCK) return;
+    if (vk == VK_ESCAPE) { StopHotkeyEdit(); return; }
+    const int at = g.hotkeyEdit;
+    Hotkey k;
+    if (vk != VK_BACK && vk != VK_DELETE) {
+        auto down = [](int key) { return GetKeyState(key) < 0; };
+        k.key = vk;
+        k.mods = (down(VK_CONTROL) ? MOD_CONTROL : 0) | (down(VK_MENU) ? MOD_ALT : 0) | (down(VK_SHIFT) ? MOD_SHIFT : 0) | (down(VK_LWIN) || down(VK_RWIN) ? MOD_WIN : 0);
+        std::wstring no;
+        if (kHotkeys[at].count > 1) {
+            k.key = vk >= '1' && vk <= '9' ? '1' : vk >= VK_NUMPAD1 && vk <= VK_NUMPAD9 ? VK_NUMPAD1 : vk >= VK_F1 && vk <= VK_F9 ? VK_F1 : 0;
+            if (!k.key) no = L"Profiles need a row of nine keys: press 1, F1 or 1 on the number pad, with Ctrl, Alt or both.";
+        }
+        if (no.empty() && !ValidHotkey(k)) no = L"Add Ctrl or Alt, so it doesn't get in the way when you type or play.";
+        for (int i = 0; no.empty() && i < kHotkeyCount; ++i) {
+            const Hotkey& o = g.cfg.hotkeys.*kHotkeys[i].key;
+            if (i != at && o.key && o.mods == k.mods && o.key < k.key + kHotkeys[at].count && k.key < o.key + kHotkeys[i].count)
+                no = L"That is already used for " + std::wstring(kHotkeys[i].name) + L". Pick another one.";
+        }
+        if (!no.empty()) { g.hotkeyHint = no; Redraw(); return; }
+    }
+    g.cfg.hotkeys.*kHotkeys[at].key = k;
+    StopHotkeyEdit();
+    ScheduleSave();
+}
+
 void OnForeground() {
     HWND fg = GetForegroundWindow();
     if (!fg) return;
@@ -708,7 +876,7 @@ void SetOn(bool on) {
     g.cfg.enabled = on;
     Sync(true);
     UpdateStatus();
-    SaveConfig(g.cfg);              // save right away so the state survives a crash or power loss
+    SaveNow();                      // save right away so the state survives a crash or power loss
 }
 
 void FitNameEdit();
@@ -735,7 +903,7 @@ void SetOverride(int idx) {
     g.overrideExe = g.lastExternalExe;
     if (!g.cfg.enabled) SetOn(true);
     SelectProfile(idx);
-    SaveConfig(g.cfg);
+    SaveNow();
 }
 
 void ToggleEnabled() { SetOn(!g.cfg.enabled); }
@@ -751,20 +919,22 @@ void ShutdownEngine() {
     static bool done = false;
     if (done) return;
     done = true;
-    g.holo.Stop();
     g.overlay.Hide();
     g.fpsOverlay.Hide();
+    g.holo.Stop();
+    // The screen and the settings come first: when Windows shuts down, it gives a program only a few seconds.
+    if (g.gameResActive) RestoreSavedMode(g.gameResDev);
+    if (g.pending.active) RestoreSavedMode(g.pending.dev);
+    if (!g.cfg.enabled) g.engine.Shutdown();
+    NoteOriginals();
+    g.cfg.leftApplied = g.cfg.enabled;
+    SaveConfig(g.cfg);
+    if (g.cfg.enabled) g.engine.Detach();
     g.fps.Stop();
     g.fans.Stop();                  // fans go back to automatic
     g.rgb.Stop();                   // lights stay as they are when Power is on
     if (g.rgbEngine.Poll() == RgbEngine::Running) Sleep(300);   // let it pass on the last command
     g.rgbEngine.Stop();
-    if (g.gameResActive) RestoreSavedMode(g.gameResDev);
-    if (g.pending.active) RestoreSavedMode(g.pending.dev);
-    g.cfg.leftApplied = g.cfg.enabled;
-    SaveConfig(g.cfg);
-    if (g.cfg.enabled) g.engine.Detach();
-    else g.engine.Shutdown();
 }
 
 void NewProfile(const Profile* copyOf) {
@@ -965,10 +1135,10 @@ void ShowFixColorsMenu(const gp::RectF& anchor) {
 void ShowAbout() {
     Tell(L"Help and hotkeys",
         L"These work everywhere, also in games:\n"
-        L"Ctrl+Alt+V: power on or off\n"
-        L"Ctrl+Alt+X: crosshair on or off\n"
-        L"Ctrl+Alt+F: FPS counter on or off\n"
-        L"Ctrl+Alt+1 to 9: color profile 1 to 9\n\n"
+        L"Power: " + HotkeyText(0) + L"\n"
+        L"Crosshair: " + HotkeyText(1) + L"\n"
+        L"FPS counter: " + HotkeyText(2) + L"\n"
+        L"Color profile 1 to 9: " + HotkeyText(3) + L"\n\n"
         L"In this window:\n"
         L"Ctrl+K: search\n"
         L"Tab, arrows and Enter: use Rads without a mouse\n"
@@ -979,18 +1149,19 @@ void ShowAbout() {
 void ShowTrayMenu() {
     HMENU m = CreatePopupMenu();
     HMENU prof = CreatePopupMenu();
+    const HotkeySettings& hk = g.cfg.hotkeys;
+    auto with = [](const wchar_t* name, const Hotkey& k) { return k.key ? name + (L"\t" + HotkeyText(k)) : std::wstring(name); };
     for (size_t i = 0; i < g.cfg.profiles.size() && i < 200; ++i) {
-        std::wstring text = g.cfg.profiles[i].name;
-        if (i < 9) text += L"\tCtrl+Alt+" + std::to_wstring(i + 1);
+        const std::wstring text = with(g.cfg.profiles[i].name.c_str(), i < 9 && hk.profiles.key ? Hotkey{ hk.profiles.mods, hk.profiles.key + (unsigned)i } : Hotkey{});
         UINT flags = MF_STRING | ((int)i == g.cfg.selected ? MF_CHECKED : 0);
         AppendMenuW(prof, flags, IDM_TRAY_PROFILE0 + (UINT)i, text.c_str());
     }
     AppendMenuW(m, MF_STRING, IDM_TRAY_OPEN, L"Open Rads");
     SetMenuDefaultItem(m, IDM_TRAY_OPEN, FALSE);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING | (g.cfg.enabled ? MF_CHECKED : 0), IDM_TRAY_ENABLED, L"Power\tCtrl+Alt+V");
-    AppendMenuW(m, MF_STRING | (g.cfg.crosshair.enabled ? MF_CHECKED : 0), IDM_CROSSHAIR, L"Crosshair\tCtrl+Alt+X");
-    AppendMenuW(m, MF_STRING | (g.cfg.fps.enabled ? MF_CHECKED : 0), IDM_FPS, L"FPS counter\tCtrl+Alt+F");
+    AppendMenuW(m, MF_STRING | (g.cfg.enabled ? MF_CHECKED : 0), IDM_TRAY_ENABLED, with(L"Power", hk.power).c_str());
+    AppendMenuW(m, MF_STRING | (g.cfg.crosshair.enabled ? MF_CHECKED : 0), IDM_CROSSHAIR, with(L"Crosshair", hk.crosshair).c_str());
+    AppendMenuW(m, MF_STRING | (g.cfg.fps.enabled ? MF_CHECKED : 0), IDM_FPS, with(L"FPS counter", hk.fps).c_str());
     AppendMenuW(m, MF_POPUP, (UINT_PTR)prof, L"Color profile");
     AppendMenuW(m, MF_STRING | (g.cfg.autoSwitch ? MF_CHECKED : 0), IDM_AUTOSWITCH, L"Game configs");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -1033,9 +1204,10 @@ void RevertPendingResolution() {
     g.pending.active = false;
     KillTimer(g.hwnd, TIMER_RES);
     CloseOverlay();
-    RestoreSavedMode(g.pending.dev);
-    g.resNotice = L"Your previous resolution is back.";
-    g.resNoticeBad = false;
+    const bool back = RestoreSavedMode(g.pending.dev);
+    KeepOriginals();
+    g.resNotice = back ? L"Your previous resolution is back." : L"Windows didn't switch back. Pick your resolution below and press Apply.";
+    g.resNoticeBad = !back;
     Redraw();
 }
 
@@ -1052,13 +1224,15 @@ void KeepPendingResolution() {
         g.resNotice = L"Windows could not save that resolution.";
         g.resNoticeBad = true;
     }
+    KeepOriginals();
     Redraw();
 }
 
 void TryResolution(DisplayMode m) {
     const std::wstring dev = TargetDevice(g.cfg.monitor);
     if (m.w < 640 || m.h < 480) { g.resNotice = L"Enter a width of at least 640 and a height of at least 480."; g.resNoticeBad = true; Redraw(); return; }
-    if (g.gameResActive) { RestoreSavedMode(g.gameResDev); g.gameResActive = false; }
+    if (g.gameResActive) { g.gameResActive = !RestoreSavedMode(g.gameResDev); KeepOriginals(); }
+    g.gameResTried.clear();
     if (!TestMode(dev, m)) {
         g.resNotice = L"Your graphics driver doesn't offer " + ModeText(m.w, m.h) + (m.hz ? L" at " + std::to_wstring(m.hz) + L" Hz" : L"") +
             L". Add it first in AMD Software (Display, Custom Resolutions) or the NVIDIA Control Panel (Change resolution, Customize). "
@@ -1073,6 +1247,7 @@ void TryResolution(DisplayMode m) {
         Redraw();
         return;
     }
+    KeepOriginals();
     CurrentMode(dev, m);
     g.pending.active = true;
     g.pending.dev = dev;
@@ -1663,8 +1838,9 @@ void DrawCaption(gp::Graphics& gr) {
 }
 
 // The line under the page stays empty until something happened: work that is running, its result or a problem.
-void Footer(gp::Graphics& gr, const std::wstring& problem = {}) {
-    const bool busy = !g.job.empty(), warn = !busy && (!problem.empty() || g.jobResult.empty());
+void Footer(gp::Graphics& gr, const std::wstring& pageProblem = {}) {
+    const std::wstring& problem = g.saveError.empty() ? pageProblem : g.saveError;
+    const bool busy = !g.job.empty(), warn = !busy && (!problem.empty() || g.jobResult.empty() || g.jobResult == g.jobProblem);
     const std::wstring& s = busy ? g.job : !problem.empty() ? problem : !g.jobResult.empty() ? g.jobResult : g.message;
     if (s.empty()) return;
     BeginBlock(gr, gp::RectF(kSide + 4, kH - 44, kW - kSide - 8, 28));
@@ -1885,6 +2061,7 @@ void DrawHome(gp::Graphics& gr) {
     HomeCell(gr, cell(0), nullptr, L"Crosshair", x.enabled ? L"Showing" : L"Hidden", x.enabled, [] { ToggleCrosshair(); });
     HomeCell(gr, cell(1), L"\uE7FC", L"Game configs", std::to_wstring(g.cfg.games.size()) + (g.cfg.games.size() == 1 ? L" game" : L" games"), g.cfg.autoSwitch, [] { ToggleAutoSwitch(); });
     HomeCell(gr, cell(2), L"\uE7F4", L"Resolution", ModeText(cur.w, cur.h) + L", " + std::to_wstring(cur.hz) + L" Hz", -1, [] { SetPage(P_RES); });
+    if (!g.saveError.empty()) Footer(gr);                    // other problems are in the line under Power
 }
 
 // -------------------------------------------------------------- COLOR ----
@@ -1939,7 +2116,7 @@ void DrawProfilesCard(gp::Graphics& gr, const gp::RectF& r) {
         Text(gr, name, g.fBody.get(), sel ? pal::text : pal::soft, gp::RectF(row.X + 9, row.Y, row.Width - 74, row.Height));
         if (g.cfg.enabled && i == g.appliedProfile) Dot(gr, row.GetRight() - 46, row.Y + row.Height / 2, 3.5f, pal::on);
         if (i < 9) Text(gr, std::to_wstring(i + 1), g.fSmall.get(), pal::faint, gp::RectF(row.GetRight() - 34, row.Y, 24, row.Height), 1);
-        AddHit(id, row, [i] { g.overrideProfile = -1; if (i != g.cfg.selected) SelectProfile(i); }, i < 9 ? L"Ctrl+Alt and its number switches to it, also in games. Right-click to duplicate or delete." : L"Right-click to duplicate or delete.")
+        AddHit(id, row, [i] { g.overrideProfile = -1; if (i != g.cfg.selected) SelectProfile(i); }, i < 9 ? HotkeyTip(3, L" switch between the first nine, also in games. ", L"Right-click to duplicate or delete.") : L"Right-click to duplicate or delete.")
             .rclick = [i, row] { ShowProfileMenu(i, row); };
     }
 }
@@ -1996,25 +2173,74 @@ void DrawPreviewScene(gp::Graphics& gr, const gp::RectF& r, float rad = 16) {
     gr.Restore(st);
 }
 
+bool CopyText(const std::wstring& s) {
+    if (!OpenClipboard(g.hwnd)) return false;
+    bool ok = false;
+    if (EmptyClipboard()) if (HGLOBAL m = GlobalAlloc(GMEM_MOVEABLE, (s.size() + 1) * sizeof(wchar_t))) {
+        if (void* p = GlobalLock(m)) { std::copy_n(s.c_str(), s.size() + 1, static_cast<wchar_t*>(p)); GlobalUnlock(m); ok = SetClipboardData(CF_UNICODETEXT, m) != nullptr; }
+        if (!ok) GlobalFree(m);                              // otherwise it belongs to Windows now
+    }
+    CloseClipboard();
+    return ok;
+}
+std::wstring PasteText() {
+    std::wstring s;
+    if (!OpenClipboard(g.hwnd)) return s;
+    if (HANDLE m = GetClipboardData(CF_UNICODETEXT)) if (const void* p = GlobalLock(m)) {
+        const wchar_t* t = static_cast<const wchar_t*>(p);
+        s.assign(t, wcsnlen(t, std::min<size_t>(GlobalSize(m) / sizeof(wchar_t), 200)));       // a code is much shorter
+        GlobalUnlock(m);
+    }
+    CloseClipboard();
+    return s;
+}
+
+void CopyCrosshair() {
+    g.jobResult = CopyText(EncodeCrosshair(g.cfg.crosshair)) ? L"Copied. Paste the code in a chat to share your crosshair." : L"Another program is using the clipboard. Try again.";
+    Redraw();
+}
+void PasteCrosshair() {
+    CrosshairSettings look;
+    if (DecodeCrosshair(PasteText(), look)) {
+        ApplyCrosshairLook(g.cfg.crosshair, look);
+        g.jobResult = L"The crosshair from the code is yours now.";
+        UpdateCrosshair();
+        ScheduleSave();
+    } else {
+        g.jobResult = g.jobProblem = L"No crosshair code found. Copy one first, it starts with RADS1.";
+    }
+    Redraw();
+}
+
 const unsigned kOverlayColors[] = { 0x00FF78, 0x22D3EE, 0xFF3DF0, 0xFF3B3B, 0xFFE600, 0xFFFFFF, 0xFF8A00, 0x8B5CF6 };
 
 void DrawCrosshairPage(gp::Graphics& gr) {
     OverlayTabs(gr, PageTitle(gr, L"Overlay", L"A crosshair on your screen, not in the game."));
     CrosshairSettings& c = g.cfg.crosshair;
-    TopSwitch(gr, L"Show crosshair", c.enabled, [] { ToggleCrosshair(); }, L"Ctrl+Alt+X does the same, anywhere.");
+    TopSwitch(gr, L"Show crosshair", c.enabled, [] { ToggleCrosshair(); }, HotkeyTip(1, L" does the same, anywhere."));
     auto changed = [] { UpdateCrosshair(); Redraw(); ScheduleSave(); };
 
-    const gp::RectF scene(kLX, 100, kCW, 300);
+    const gp::RectF scene(kLX, 100, kCW, 236);
     BeginBlock(gr, scene);
     DrawPreviewScene(gr, scene);
-    gr.SetPixelOffsetMode(gp::PixelOffsetModeNone);
     DrawCrosshair(gr, std::floor(scene.X + scene.Width / 2), std::floor(scene.Y + scene.Height / 2), c, 2.0f);
-    gr.SetPixelOffsetMode(gp::PixelOffsetModeHalf);
 
-    const gp::RectF oc(kLX, 416, kCW, 16 + kRow);
+    const gp::RectF lc(kLX, scene.GetBottom() + kGap, kCW, 2 * kPad + 2 * kControl + 8);
+    CardFrame(gr, lc, nullptr);
+    const float pw = (lc.Width - 2 * kPad - 3 * 8) / 4, cw = (lc.Width - 2 * kPad - 8) / 2;
+    const std::wstring code = EncodeCrosshair(c);
+    for (int i = 0; i < 4; ++i)
+        OptionTile(gr, gp::RectF(lc.X + kPad + i * (pw + 8), lc.Y + kPad, pw, kControl), kCrosshairPresets[i].name, L"", code == EncodeCrosshair(kCrosshairPresets[i].look),
+                   [i, changed] { ApplyCrosshairLook(g.cfg.crosshair, kCrosshairPresets[i].look); changed(); }, L"A ready-made crosshair. It replaces the one you have.");
+    Button(gr, gp::RectF(lc.X + kPad, lc.GetBottom() - kPad - kControl, cw, kControl), L"Copy code", [] { CopyCrosshair(); }, 0, L"\uE8C8", L"Copies your crosshair as a short text to share.");
+    Button(gr, gp::RectF(lc.X + kPad + cw + 8, lc.GetBottom() - kPad - kControl, cw, kControl), L"Paste code", [] { PasteCrosshair(); }, 0, L"\uE77F", L"Uses a crosshair code you copied. It replaces the one you have.");
+
+    const gp::RectF oc(kLX, lc.GetBottom() + kGap, kCW, 16 + 2 * kRow);
     CardFrame(gr, oc, nullptr);
     Row(gr, gp::RectF(oc.X + 8, oc.Y + 8, oc.Width - 16, kRow), L"Only in games", L"The games you added under Games", ROW_SWITCH, c.onlyInGames,
         [changed] { g.cfg.crosshair.onlyInGames = !g.cfg.crosshair.onlyInGames; changed(); });
+    Row(gr, gp::RectF(oc.X + 8, oc.Y + 8 + kRow, oc.Width - 16, kRow), L"Hide while aiming", L"While you hold right click", ROW_SWITCH, c.hideOnAim,
+        [changed] { g.cfg.crosshair.hideOnAim = !g.cfg.crosshair.hideOnAim; changed(); });
 
     const bool arms = c.style == 0 || c.style == 1 || c.style == 4;
     const int extra = g.crossMore ? (c.style == 1 ? 3 : 2) : 0;                        // options under More
@@ -2346,6 +2572,7 @@ void DrawFans(gp::Graphics& gr) {
         std::wstring head, body;
         gp::Color dot = pal::warn;
         switch (st.state) {
+        case FanStatus::Stopping: head = L"Stopping"; body = L"Giving your fans back to automatic."; break;
         case FanStatus::Installing:
             head = L"Setting up"; body = L"Windows asks for permission twice the first time: once to install the PawnIO driver and once to start fan control.";
             break;
@@ -2359,6 +2586,7 @@ void DrawFans(gp::Graphics& gr) {
         case FanStatus::Running: head = L"No adjustable fans found"; body = L"Your motherboard may not be supported yet, or the fans are on a hub that runs at one speed."; break;
         default: head = L"Fan control is off"; body = L"Your PC decides the speeds. Turn it on with the switch at the top; Windows asks for permission each time."; dot = pal::faint;
         }
+        if (const wchar_t* w = st.Warning()) { body = w; dot = pal::warn; }
         const gp::RectF c(kX0, 100, kX1 - kX0, 92);
         CardFrame(gr, c, nullptr);
         Status(gr, c, dot, head, body);
@@ -2378,7 +2606,8 @@ void DrawFans(gp::Graphics& gr) {
     std::wstring temps;
     if (st.cpu > 0) temps = L"CPU " + std::to_wstring(st.cpu) + L" °C";
     if (st.gpu > 0) temps += (temps.empty() ? L"GPU " : L"    GPU ") + std::to_wstring(st.gpu) + L" °C";
-    Text(gr, st.hot ? L"Too hot, so fans you set are at 100%    " + temps : temps, g.fSmall.get(), st.hot ? pal::warn : pal::muted, gp::RectF(c.GetRight() - 480, c.Y + 18, 462, 20), 2);
+    const wchar_t* warning = st.Warning();
+    Text(gr, st.hot ? L"Too hot, so fans you set are at 100%    " + temps : warning ? std::wstring(warning) : temps, g.fSmall.get(), st.hot || warning ? pal::warn : pal::muted, gp::RectF(c.X + 90, c.Y + 18, c.Width - 108, 20), 2);
 
     ScrollView list(gr, L"fans", g.fanScroll, n, visible, rowH, gp::RectF(c.X + 4, c.Y + 52, c.Width - 8, std::min(n, visible) * rowH));
     float y = list.y;
@@ -2550,7 +2779,7 @@ void CleanTempFiles() {
         const TempFiles t = CleanTemp(TempFolder(), false);
         if (!t.files) return std::wstring(L"There are no old temporary files to remove.");
         g.jobNext = [t] {                                    // read by the window after this thread has posted its result
-            Ask(L"Delete " + std::to_wstring(t.files) + L" temporary files?", L"This frees up to " + FileSize(t.bytes) + L". Only files in your temp folder that nothing used for two days are removed.\n\nThey don't go to the Recycle Bin.", L"Delete", [] {
+            Ask(L"Delete " + std::to_wstring(t.files) + L" temporary files?", L"This frees up to " + FileSize(t.bytes) + L". Only files in your temp folder whose dates are all more than two days old are removed. Files in use stay.\n\nThey don't go to the Recycle Bin.", L"Delete", [] {
                 StartJob(L"Deleting old temporary files", [] { return L"Freed " + FileSize(CleanTemp(TempFolder(), true).bytes) + L"."; });
             }, true);
         };
@@ -2580,9 +2809,13 @@ void OptimizeTitle(gp::Graphics& gr, const wchar_t* sub) {
 
 void TweakRow(gp::Graphics& gr, const gp::RectF& row, const TweakInfo& t) {
     const std::wstring tid = t.id, name = t.title;
-    Row(gr, row, name, t.desc, ROW_SWITCH, t.on, [tid, name, on = t.on] {
-        SwitchTweaks({ tid }, !on, L"Changing " + name, name + (on ? L" is off. Your previous setting is back." : L" is on."));
+    Row(gr, row, name, t.desc, ROW_SWITCH, t.on, [tid, name, on = t.on, was = t.wasOn] {
+        SwitchTweaks({ tid }, !on, L"Changing " + name, name + (!on ? L" is on." : was ? L" is off. It was on before Rads; Undo turns it back on." : L" is off. Your previous setting is back."));
     }, t.tip);
+    if (t.after != TA_NOTHING) {
+        const float x = row.X + 9 + TextWidth(gr, name, g.fBody.get()) + 12;
+        Text(gr, t.after == TA_RESTART ? L"after a restart" : L"after signing in again", g.fSmall.get(), pal::faint, gp::RectF(x, row.Y + (row.Height - 37) / 2 + 1, row.GetRight() - (t.admin ? 84 : 62) - x, 20));
+    }
     if (t.admin) Text(gr, L"\uEA18", g.fIconSm.get(), pal::faint, gp::RectF(row.GetRight() - 82, row.Y, 22, row.Height), 1);      // a shield: asks for permission
 }
 
@@ -2607,14 +2840,14 @@ void UseRecommended() {
 }
 
 void UndoAllTweaks() {
-    std::vector<std::wstring> ids;
-    for (const TweakInfo& t : g.tweaks) if (t.changed) ids.push_back(t.id);
-    Ask(L"Undo everything?", L"This puts back every Windows setting Rads changed, under Speed and Look.", L"Undo", [ids] { SwitchTweaks(ids, false, L"Putting your settings back", L"Your previous Windows settings are back."); });
+    Ask(L"Undo everything?", L"This puts back every Windows setting Rads changed, under Speed and Look.", L"Undo", [hwnd = g.hwnd] {
+        StartJob(L"Putting your settings back", [hwnd] { return TweakResult(UndoTweaks(hwnd), L"Your previous settings are back. Anything changed outside Rads was left alone."); });
+    });
 }
 
 void DrawPerformance(gp::Graphics& gr) {
     OptimizeTitle(gr, L"Turning one off puts your old setting back.");
-    const int first = CountTweaks(TweakFirst), rest = CountTweaks(TweakRest), changed = CountTweaks([](const TweakInfo& t) { return t.changed; });
+    const int first = CountTweaks(TweakFirst), rest = CountTweaks(TweakRest), changed = CountChanged(g.tweaks);
     const gp::RectF c(kX0, 100, kX1 - kX0, 52 + (first + 1) / 2 * kRow + 6);
     CardFrame(gr, c, L"Recommended");
     const bool all = CountTweaks([](const TweakInfo& t) { return t.recommended && !t.on; }) == 0;
@@ -2724,7 +2957,9 @@ void RustTabs(gp::Graphics& gr, float x) {
     Tabs(gr, x, { L"Holosight", L"Graphics" }, g.rustTab, [](int i) { g.rustTab = i == 1; g.jobResult.clear(); if (g.rustTab) RefreshGfx(); });
 }
 
-void HoloChanged() { UpdateCrosshair(); UpdateHolo(); Redraw(); ScheduleSave(); }
+void HoloChanged() { g.holo.ClearProblem(); UpdateCrosshair(); UpdateHolo(); Redraw(); ScheduleSave(); }
+void WarmHolo() { if (g.cfg.holo.enabled && !g.cfg.holo.wholeScreen) HoloRemap::Warm(); }        // so it starts at once in the game
+void ToggleHolo() { g.cfg.holo.enabled = !g.cfg.holo.enabled; WarmHolo(); Sync(); HoloChanged(); }
 
 // Would the color remap change this color too?
 bool HoloChanges(unsigned rgb) {
@@ -2748,7 +2983,7 @@ void HoloPicture(gp::Graphics& gr, const gp::RectF& p, const gp::Color& ink, flo
 void DrawRust(gp::Graphics& gr) {
     HoloSettings& h = g.cfg.holo;
     RustTabs(gr, PageTitle(gr, L"Rust", L"Gives your holosight another color."));
-    TopSwitch(gr, L"Change the holo", h.enabled, [] { g.cfg.holo.enabled = !g.cfg.holo.enabled; Sync(); Redraw(); ScheduleSave(); }, L"Paints over the reticle on your screen. Nothing goes into the game.");
+    TopSwitch(gr, L"Change the holo", h.enabled, [] { ToggleHolo(); }, L"Paints over the reticle on your screen. Nothing goes into the game.");
     static const struct { const wchar_t* name; unsigned rgb; } reticles[] = { { L"Red", 0xEB2D37 }, { L"Green", 0x3BE25A }, { L"Cyan", 0x35D6DA }, { L"Blue", 0x3C9BF5 } };
     const float sw = (kCW - 2 * kPad - 3 * 8) / 4, th = 92;
     auto tile = [&](const gp::RectF& c, int i, const wchar_t* name, unsigned rgb, bool sel, float thick, std::function<void()> pick) {
@@ -2780,23 +3015,32 @@ void DrawRust(gp::Graphics& gr) {
     const gp::RectF oc(kLX, ac.GetBottom() + kGap, kCW, 16 + 2 * kRow);
     CardFrame(gr, oc, nullptr);
     Row(gr, gp::RectF(oc.X + 8, oc.Y + 8, oc.Width - 16, kRow), L"Only while aiming", L"While you hold right click", ROW_SWITCH, h.aimOnly, [] { g.cfg.holo.aimOnly = !g.cfg.holo.aimOnly; HoloChanged(); });
-    Row(gr, gp::RectF(oc.X + 8, oc.Y + 8 + kRow, oc.Width - 16, kRow), L"Only the holo", L"Off changes that color everywhere", ROW_SWITCH, !h.wholeScreen, [] { g.cfg.holo.wholeScreen = !g.cfg.holo.wholeScreen; HoloChanged(); },
+    Row(gr, gp::RectF(oc.X + 8, oc.Y + 8 + kRow, oc.Width - 16, kRow), L"Only the holo", L"Off changes that color everywhere", ROW_SWITCH, !h.wholeScreen, [] { g.cfg.holo.wholeScreen = !g.cfg.holo.wholeScreen; WarmHolo(); HoloChanged(); },
         L"On is best. It needs borderless window and HDR off. Off uses Windows' color filter for the whole screen.");
 
     const gp::RectF sc(kRX, w.GetBottom() + kGap, kCW, oc.GetBottom() - w.GetBottom() - kGap);
     CardFrame(gr, sc, nullptr);
-    const int state = h.enabled && !h.wholeScreen ? g.holo.Now() : HoloRemap::Off;
+    const int state = HoloState();
+    const bool off = h.enabled && !g.cfg.enabled;
     const bool bad = h.enabled && (h.wholeScreen ? g.holoFailed : state >= HoloRemap::NoCapture);
     const bool clash = h.enabled && ((g.cfg.crosshair.enabled && HoloChanges(g.cfg.crosshair.color)) || (h.wholeScreen && g.cfg.fps.enabled && HoloChanges(g.cfg.fps.color)));
     std::wstring head = L"Off", text = L"Turn it on with the switch at the top, then open Rust and aim with a holosight.";
-    if (bad && h.wholeScreen) { head = L"Not possible on this Windows"; text = L"Windows' color filter isn't available."; }
+    if (off) { head = L"Power is off"; text = L"Turn Power on with the button at the top right, then the holo changes too."; }
+    else if (bad && h.wholeScreen) { head = L"Not possible on this Windows"; text = L"Windows' color filter isn't available."; }
     else if (state == HoloRemap::Hdr) { head = L"Paused, HDR is on"; text = L"Turn HDR off in Windows' display settings, or switch Only the holo off."; }
     else if (state == HoloRemap::OldWindows) { head = L"Needs a newer Windows"; text = L"Changing only the holo needs Windows 10 version 2004 or newer. Switch Only the holo off to use the whole screen."; }
+    else if (state == HoloRemap::Rotated) { head = L"Your screen is turned"; text = L"This needs Landscape in Windows' display settings. Or switch Only the holo off."; }
     else if (bad) { head = L"Waiting for the picture"; text = L"Windows doesn't hand over the game's picture. Set Rust to borderless window, or switch Only the holo off."; }
     else if (h.enabled && h.color == (h.target == 4 ? 0 : h.target == 7 ? 1 : h.target == 6 ? 2 : h.target == 5 ? 3 : -1)) { head = L"Same color twice"; text = L"Your reticle already has the color you want. Pick another one."; }
     else if (clash) { head = L"Your overlay has the same color"; text = std::wstring(h.wholeScreen ? L"Your crosshair or FPS counter" : L"Your crosshair") + L" is as " + (h.color == 1 ? L"green" : h.color == 2 ? L"cyan" : h.color == 3 ? L"blue" : L"red") + L" as the reticle, so it changes in Rust too. Give it another color, like white."; }
     else if (h.enabled) { head = L"On, starts with Rust"; text = std::wstring(L"In Rust, set Holo Sight Colour to ") + reticles[h.color].name + L" under Options, Accessibility. It works only while Rust is in front."; }
-    Status(gr, sc, bad || clash ? pal::warn : h.enabled ? pal::on : pal::faint, head, text);
+    if (h.enabled && !off && !bad && !clash && !h.wholeScreen) if (const HoloRemap::Cost cost = g.holo.Measured(); cost.frames >= 60) {
+        wchar_t b[96];
+        const double ms = cost.gpuFrames ? cost.gpuAverageMs : cost.cpuAverageMs;
+        swprintf_s(b, L"\n\nMeasured on this PC: %.2f ms per frame on your %s.", ms, cost.gpuFrames ? L"graphics card" : L"processor");
+        text += b;
+    }
+    Status(gr, sc, off || bad || clash ? pal::warn : h.enabled ? pal::on : pal::faint, head, text);
     Footer(gr);
 }
 
@@ -2804,6 +3048,7 @@ void DrawRust(gp::Graphics& gr) {
 
 // Shows the frame rate over the program in front, whatever it is.
 void UpdateFps() {
+    const PhysicalPixels px;                                 // the game's window in real pixels, also on a second monitor with other scaling
     const FpsSettings& f = g.cfg.fps;
     if (!f.enabled || g.fps.Now() != FpsMeter::Running) { g.fpsOverlay.Hide(); return; }
     g.fps.Watch(g.fgPid);
@@ -2817,7 +3062,8 @@ void UpdateFps() {
     const bool full = area.left <= mi.rcMonitor.left && area.top <= mi.rcMonitor.top && area.right >= mi.rcMonitor.right && area.bottom >= mi.rcMonitor.bottom;
     if (f.fullscreenOnly && !full) { g.fpsOverlay.Hide(); return; }
     IntersectRect(&area, &area, &mi.rcMonitor);
-    g.fpsOverlay.Show(f, area, now, (int)std::lround(g.fps.Low()));
+    const std::vector<float> times = f.frameTimes ? g.fps.Times() : std::vector<float>();
+    g.fpsOverlay.Show(f, area, now, (int)std::lround(g.fps.Low()), f.frameTimes ? &times : nullptr);
 }
 
 // ask: Windows may show its permission prompt now.
@@ -2827,7 +3073,7 @@ void StartFps(bool ask) {
         SetTimer(g.hwnd, TIMER_FPS, 500, nullptr);
     } else {
         KillTimer(g.hwnd, TIMER_FPS);
-        g.fps.Stop();
+        g.fps.StopAsync();
     }
     UpdateFps();
 }
@@ -2853,7 +3099,7 @@ void AllowFpsForever() {
 void DrawFpsPage(gp::Graphics& gr) {
     FpsSettings& f = g.cfg.fps;
     OverlayTabs(gr, PageTitle(gr, L"Overlay", L"Your frames per second, in any game."));
-    TopSwitch(gr, L"Show FPS", f.enabled, [] { ToggleFps(); }, L"Ctrl+Alt+F does the same, anywhere. Exclusive fullscreen hides the number, so play borderless.");
+    TopSwitch(gr, L"Show FPS", f.enabled, [] { ToggleFps(); }, HotkeyTip(2, L" does the same, anywhere. ", L"Exclusive fullscreen hides the number, so play borderless."));
     auto changed = [] { UpdateFps(); Redraw(); ScheduleSave(); };
 
     const gp::RectF scene(kLX, 100, kCW, 250);
@@ -2861,8 +3107,14 @@ void DrawFpsPage(gp::Graphics& gr) {
     DrawPreviewScene(gr, scene);
     {
         const gp::GraphicsState st = gr.Save();
-        const SIZE z = DrawFps(gr, 0, -2000, f, 144, 97);    // only to measure it
-        DrawFps(gr, f.corner % 2 ? scene.GetRight() - z.cx - 14 : scene.X + 14, f.corner / 2 ? scene.GetBottom() - z.cy - 14 : scene.Y + 14, f, 144, 97);
+        static const std::vector<float> sample = [] {        // steady, with two stutters
+            std::vector<float> v;
+            for (int i = 0; i < 240; ++i) v.push_back(6.9f + 0.5f * std::sin(i * 0.7f) + 0.3f * std::sin(i * 2.3f) + (i == 90 || i == 181 ? 9.0f : i == 91 || i == 182 ? 4.0f : 0.0f));
+            return v;
+        }();
+        const std::vector<float>* times = f.frameTimes ? &sample : nullptr;
+        const SIZE z = DrawFps(gr, 0, -2000, f, 144, 97, times);       // only to measure it
+        DrawFps(gr, f.corner % 2 ? scene.GetRight() - z.cx - 14 : scene.X + 14, f.corner / 2 ? scene.GetBottom() - z.cy - 14 : scene.Y + 14, f, 144, 97, times);
         gr.Restore(st);
     }
 
@@ -2879,7 +3131,7 @@ void DrawFpsPage(gp::Graphics& gr) {
     if (ask) Button(gr, gp::RectF(sc.X + kPad, sc.GetBottom() - 52, 90, kControl), L"Allow", [] { StartFps(true); Redraw(); }, 1);
     if (buttons) Button(gr, gp::RectF(sc.X + kPad + (ask ? 98 : 0), sc.GetBottom() - 52, 146, kControl), L"Never ask again", [] { AllowFpsForever(); }, 0, nullptr, L"Without this, Windows asks each time the counter starts.");
 
-    const gp::RectF c(kRX, 100, kCW, 212 + kRow * (g.fpsMore ? 4 : 1) + 8);
+    const gp::RectF c(kRX, 100, kCW, 212 + kRow * (g.fpsMore ? 5 : 1) + 8);
     CardFrame(gr, c, nullptr);
     static const wchar_t* corners[] = { L"Top left", L"Top right", L"Bottom left", L"Bottom right" };
     const float tw = (c.Width - 2 * kPad - 8) / 2;
@@ -2888,13 +3140,14 @@ void DrawFpsPage(gp::Graphics& gr) {
     Swatches(gr, c.X + kPad, c.Y + 116, 43, kOverlayColors, 8, f.color, [changed](unsigned v) { g.cfg.fps.color = v; changed(); });
     Slider(gr, c.X + kPad, c.GetRight() - kPad, c.Y + 158, L"Size", &f.size, 14, 48, 22, std::to_wstring(f.size) + L" px", 7, L"How tall the numbers are.");
     float y = c.Y + 212;
-    MoreRow(gr, gp::RectF(c.X + 8, y, c.Width - 16, kRow), L"1% low, dark box, only in fullscreen", g.fpsMore);
+    MoreRow(gr, gp::RectF(c.X + 8, y, c.Width - 16, kRow), L"1% low, frame times, dark box, fullscreen", g.fpsMore);
     if (g.fpsMore) {
         auto row = [&](const wchar_t* name, const wchar_t* sub, bool FpsSettings::*v) {
             y += kRow;
             Row(gr, gp::RectF(c.X + 8, y, c.Width - 16, kRow), name, sub, ROW_SWITCH, f.*v, [v, changed] { g.cfg.fps.*v = !(g.cfg.fps.*v); changed(); });
         };
         row(L"1% low", L"Your slowest moments: low means stutter", &FpsSettings::low);
+        row(L"Frame times", L"A line that jumps when the game stutters", &FpsSettings::frameTimes);
         row(L"Dark box", L"Easier to read on bright scenes", &FpsSettings::panel);
         row(L"Only in fullscreen", L"Hides it over browsers and other windows", &FpsSettings::fullscreenOnly);
     }
@@ -2962,7 +3215,7 @@ void RefreshBass() {
     g.output = ReadSound();
     g.sound = g.output.now;                                 // what isn't in use right now keeps its last value
     if (g.sound.mode != SOUND_BASS) { g.sound.gain = std::clamp(before.gain, 3, g.output.MaxGain()); g.sound.hz = before.hz; }
-    if (g.sound.mode != SOUND_STEPS) g.sound.cut = before.cut;
+    if (g.sound.mode != SOUND_STEPS) { g.sound.cut = before.cut; g.sound.strength = g.cfg.footsteps; }
     g.bassChecked = GetTickCount64();
 }
 
@@ -2976,13 +3229,16 @@ void ApplyBass(bool live) {
     if (live) return;
     auto say = [](int c) -> std::wstring {
         return c == BASS_OK ? L"" : c == BASS_NO_APO ? L"Equalizer APO was not found." : c == -1 ? L"That needs permission on this PC, because Equalizer APO's folder is locked."
-             : L"Windows didn't accept that sound setting.";
+             : c == BASS_FX_DENIED ? L"Windows doesn't let Rads change the effects of this output." : c == BASS_UNSUPPORTED ? L"This output's driver doesn't have these effects."
+             : c == BASS_NO_BACKUP ? L"Your own sound settings couldn't be saved first, so nothing was changed." : c == BASS_EFFECTS_OFF ? L"Audio enhancements are off for this output."
+             : c == BASS_NO_OUTPUT ? L"There is no sound output right now." : L"Windows didn't accept that sound setting.";
     };
     if (code == BASS_DENIED) {
-        StartJob(L"Setting the sound…", [hwnd = g.hwnd, args = BassArgs(g.sound), say] { return say(RunSelfElevated(hwnd, L"--bass " + args, 30000)); });
+        StartJob(L"Setting the sound…", [hwnd = g.hwnd, args = BassArgs(g.sound, g.output.id), say] { return say(RunSelfElevated(hwnd, L"--bass " + args, 30000)); });
         return;
     }
-    g.jobResult = say(code);
+    g.jobResult = g.jobProblem = say(code);
+    if (g.dragSlider < 0 && !g.keySlide) RefreshBass();      // show what is really set now
     Redraw();
 }
 
@@ -3081,16 +3337,17 @@ void DrawBass(gp::Graphics& gr) {
         OptionTile(gr, gp::RectF(kX0 + i * (tw + 12), 100, tw, 84), options[i].name, options[i].text, ready && options[i].mode == mode, [m = options[i].mode] { SetSoundMode(m); }, options[i].tip, nullptr, true, ready);
 
     // everything else is one card: the output, and what the chosen option does
+    const StepsEffect e = StepsLevels(o.path, b);
     const float body = mode == SOUND_STEPS ? 5 * 44.0f + 28 : mode == SOUND_BASS ? 272.0f : 0.0f;
     const gp::RectF c(kX0, 200, kX1 - kX0, 84 + body);
     CardFrame(gr, c, nullptr);
     std::wstring head = o.name, text;
     switch (o.path) {
-    case SoundPath::Windows: text = mode == SOUND_BASS ? L"On. Windows plays the rest quieter to make room for the bass, so turn your volume up."
+    case SoundPath::Windows: text = o.state == SoundState::PartlyOn ? L"Only partly on. Press Footsteps & headshots again to set all of it." : mode == SOUND_BASS ? L"On. Windows plays the rest quieter to make room for the bass, so turn your volume up."
                                   : mode == SOUND_STEPS ? L"On. Can't hear a difference? Restart your game once." : L"Ready. Nothing to install."; break;
-    case SoundPath::Apo: text = mode ? L"On, through Equalizer APO." : L"Ready, through Equalizer APO."; break;
+    case SoundPath::Apo: text = mode == SOUND_STEPS ? L"On, but Equalizer APO only changes the tone: turn your volume up." : mode ? L"On, through Equalizer APO." : L"Ready, through Equalizer APO."; break;
     case SoundPath::EffectsOff: text = L"Audio enhancements are off for this output. Turn them on in Windows' sound settings."; break;
-    case SoundPath::NotSupported: text = o.apoInstalled ? L"Its driver has no sound effects. Press Choose outputs, tick it and restart the PC." : L"Its driver has no sound effects. The free Equalizer APO adds them."; break;
+    case SoundPath::NotSupported: text = o.error == BASS_FX_DENIED ? L"Windows doesn't let Rads change this output. The free Equalizer APO is another way." : o.apoInstalled ? L"Its driver has no sound effects. Press Choose outputs, tick it and restart the PC." : L"Its driver has no sound effects. The free Equalizer APO adds them."; break;
     default: head = L"No sound output"; text = L"Connect your headset or speakers.";
     }
     Status(gr, gp::RectF(c.X, c.Y, c.Width, 84), !ready ? pal::warn : mode ? pal::on : pal::faint, head, text, 170);
@@ -3103,16 +3360,21 @@ void DrawBass(gp::Graphics& gr) {
     const float top = c.Y + 84, x0 = kRX + kPad, x1 = c.GetRight() - kPad, lw = kCW - kPad - 8;
     Divider(gr, c.X + kPad, x1, top);
     if (mode == SOUND_STEPS) {
-        const StepsEffect e = StepsLevels(o.path, b);
         const struct { const wchar_t* name; double db; bool wanted; } bars[] = { { L"Footsteps", e.steps, true }, { L"Footsteps after gunfire", e.afterShots, true }, { L"Headshots", e.headshots, true },
                                                                                 { L"Gunfire", e.gunfire, false }, { L"Wind and rumble", e.rumble, false } };
         float y = top + 18;
-        for (const auto& s : bars) { EffectBar(gr, c.X + kPad, y, lw, s.name, s.db, s.wanted); y += 44; }
+        for (const auto& s : bars) if (&s != &bars[1] || e.recovers) { EffectBar(gr, c.X + kPad, y, lw, s.name, s.db, s.wanted); y += 44; }
         y = top + 18;
+        Text(gr, L"Strength", g.fBody.get(), pal::text, gp::RectF(x0 - 3, y, 200, 20));
+        static const struct { const wchar_t *name, *tip; int v; } levels[] = { { L"Light", L"Easier on your ears. Quiet sounds stay quieter for longer after gunfire.", 0 },
+            { L"Normal", L"In between.", 50 }, { L"Strong", L"The loudest footsteps, also right after gunfire.", 100 } };
+        const int level = b.strength < 25 ? 0 : b.strength < 75 ? 50 : 100;
+        const float w = (x1 - x0 - 2 * 8) / 3;
+        for (int i = 0; i < 3; ++i)
+            OptionTile(gr, gp::RectF(x0 + i * (w + 8), y + 28, w, kControl), levels[i].name, L"", level == levels[i].v, [v = levels[i].v] { g.sound.strength = g.cfg.footsteps = v; ScheduleSave(); ApplyBass(false); Redraw(); }, levels[i].tip);
+        y += 28 + kControl + 18;
         Slider(gr, x0, x1, y, L"Cut rumble below", &b.cut, 50, 300, 200, std::to_wstring(b.cut) + L" Hz", 5, L"Higher removes more wind, engines and boom, so steps stand out. Lower keeps a fuller sound.");
-        y += kSliderH;
-        if (apo) { Row(gr, gp::RectF(x0 - 12, y, x1 - x0 + 24, kRow), L"Prevent distortion", L"Plays the rest quieter instead", ROW_SWITCH, b.protect, [] { g.sound.protect = !g.sound.protect; ApplyBass(false); Redraw(); }); y += kRow; }
-        Text(gr, L"Start with your volume low. Turn this off for music and calls, because quiet noise gets louder too.", g.fSmall.get(), pal::muted, gp::RectF(x0 - 2, c.GetBottom() - 56, x1 - x0 + 4, 40), 0, true);
+        Text(gr, L"Start with your volume low, and turn this off for music and calls. The bars are estimates, your game may differ.", g.fSmall.get(), pal::muted, gp::RectF(x0 - 2, c.GetBottom() - 56, x1 - x0 + 4, 40), 0, true);
     } else {
         Dial(gr, c.X + kPad + lw / 2, top + 126, 104, L"Bass", &b.gain, max, o.Step(), L"Drag it, or use the mouse wheel.");
         static const wchar_t* names[] = { L"Light", L"Punch", L"Heavy", L"Max" };
@@ -3212,9 +3474,88 @@ void DrawThemes(gp::Graphics& gr) {
 
 void ToggleStartup() { SetStartupEnabled(!g.startup); g.startup = IsStartupEnabled(); Redraw(); }
 
+std::wstring PickSettingsFile(bool save) {
+    wchar_t file[1024] = L"";
+    if (save) wcscpy_s(file, L"Rads settings.ini");
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g.hwnd;
+    ofn.lpstrFilter = L"Rads settings (*.ini)\0*.ini\0All files\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = (DWORD)std::size(file);
+    ofn.lpstrDefExt = L"ini";
+    ofn.lpstrTitle = save ? L"Save your Rads settings" : L"Choose a Rads settings file";
+    ofn.Flags = OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST);
+    return (save ? GetSaveFileNameW(&ofn) : GetOpenFileNameW(&ofn)) ? std::wstring(file) : std::wstring();
+}
+
+void ExportSettings() {
+    const std::wstring file = PickSettingsFile(true);
+    if (file.empty()) return;
+    std::wstring error;
+    if (ExportConfig(g.cfg, file, &error)) g.jobResult = L"Your settings are saved in that file.";
+    else Tell(L"The file could not be saved", error);
+    Redraw();
+}
+
+void ImportSettings() {
+    const std::wstring file = PickSettingsFile(false);
+    if (file.empty()) return;
+    std::wstring error;
+    if (AppConfig probe = g.cfg; !ImportConfig(probe, file, &error)) { Tell(L"That file can't be used", error); return; }
+    Ask(L"Use these settings?", L"They replace your profiles, games and options. Rust's graphics, Windows' tweaks and your sound stay as they are.", L"Use them", [file] {
+        const GfxSettings gfx = g.cfg.gfx;
+        const int page = g.cfg.lastPage;
+        std::wstring why;
+        if (!ImportConfig(g.cfg, file, &why)) { Tell(L"That file can't be used", why); return; }
+        g.cfg.gfx = gfx;                                     // these are already in Rust's own file
+        g.cfg.lastPage = page;
+        g.dragSlider = -1;
+        g.overrideProfile = -1;
+        g.appliedProfile = -2;
+        g.profScroll = g.gameScroll = 0;
+        ApplyTheme(FindTheme(g.cfg.theme), true);
+        UpdateMotion();
+        SetStretch(g.cfg.stretchRes);
+        RefreshEditor();
+        RegisterHotkeys();
+        SendFans();
+        g.holo.ClearProblem();
+        WarmHolo();
+        StartFps(false);
+        Sync(true);
+        SaveNow();
+        g.jobResult = L"The settings from the file are in use.";
+        Redraw();
+    }, true);
+}
+
+void DrawHotkeys(gp::Graphics& gr) {
+    const gp::RectF c(kX0, 100, kX1 - kX0, 16 + kHotkeyCount * kRow);
+    CardFrame(gr, c, nullptr);
+    for (int i = 0; i < kHotkeyCount; ++i) {
+        const gp::RectF r(c.X + 8, c.Y + 8 + i * kRow, c.Width - 16, kRow), b(r.GetRight() - 212, r.Y + 8, 200, kControl);
+        const Scope s(kHotkeys[i].name);
+        const bool edit = g.hotkeyEdit == i, taken = !edit && (g.hotkeysTaken >> i & 1);
+        if (i) Divider(gr, c.X + kPad, c.GetRight() - kPad, r.Y);
+        RowText(gr, r, kHotkeys[i].name, taken ? L"Another program has these keys, so pick others" : kHotkeys[i].text, 224);
+        const uint64_t id = Id(L"keys");
+        const float h = Hot(id, b);
+        FillRound(gr, b, 10, Lerp(pal::item, pal::over, h));
+        if (edit) Selected(gr, b, 10);
+        Text(gr, edit ? std::wstring(L"Press the new keys") : HotkeyText(i), g.fSeg.get(), taken ? pal::warn : edit ? pal::text : Lerp(pal::soft, pal::text, h), b, 1);
+        AddHit(id, b, [i] { EditHotkey(i); }, L"Click it, then press the new keys. Backspace turns it off, Esc keeps it.");
+    }
+    if (!(g.cfg.hotkeys == HotkeySettings{}))
+        Button(gr, gp::RectF(kX1 - 200, c.GetBottom() + kGap, 200, kControl), L"Use the usual ones", [] { g.cfg.hotkeys = HotkeySettings{}; RegisterHotkeys(); ScheduleSave(); Redraw(); });
+    Footer(gr, g.hotkeyHint);
+}
+
 void DrawSettings(gp::Graphics& gr) {
-    Tabs(gr, PageTitle(gr, L"Settings", g.setTab ? L"How Rads looks and sounds." : L"How Rads starts and what it saves."), { L"General", L"Look" }, g.setTab, [](int i) { g.setTab = i; });
-    if (g.setTab) { DrawThemes(gr); return; }
+    Tabs(gr, PageTitle(gr, L"Settings", g.setTab == 1 ? L"How Rads looks and sounds." : g.setTab ? L"These work everywhere, also in games." : L"How Rads starts and what it saves."),
+         { L"General", L"Look", L"Hotkeys" }, g.setTab, [](int i) { g.setTab = i; });
+    if (g.setTab == 1) { DrawThemes(gr); return; }
+    if (g.setTab == 2) { DrawHotkeys(gr); return; }
     constexpr int rows = 6;
     const gp::RectF c(kX0, 100, kX1 - kX0, 16 + rows * kRow);
     CardFrame(gr, c, nullptr);
@@ -3228,11 +3569,16 @@ void DrawSettings(gp::Graphics& gr) {
         return w > 0 ? gp::RectF(r.GetRight() - 12 - w, r.Y + 8, w, kControl) : r;
     };
     static std::wstring backend;
-    backend = g.engine.VibranceBackendName();
+    if (const std::wstring name = g.engine.VibranceBackendName() + (g.engine.VibranceMatches(g.cfg.monitor) ? L"" : L", but not on this display: Rads uses Windows' color filter there"); name != backend) backend = name;      // a tooltip may still show the old text
     Row(gr, next(L"", L"", 0), L"Start with Windows", L"Hidden in the tray, with everything as you left it", ROW_SWITCH, g.startup, [] { ToggleStartup(); });
     Chip(gr, next(L"Display", L"For colors, crosshair and resolution", 200), L"display", g.cfg.monitor.empty() ? std::wstring(L"All displays") : ShortDevice(g.cfg.monitor), [](const gp::RectF& r) { ShowDisplayMenu(r); }, false, backend.c_str());
     Chip(gr, next(L"Fix colors", L"If they look wrong, or strong settings don't work", 120), L"fix", L"Fix", [](const gp::RectF& r) { ShowFixColorsMenu(r); });
-    Button(gr, next(L"Your settings", L"Profiles and games are saved in this folder", 120), L"Open", [] { ShellExecuteW(g.hwnd, L"open", ConfigDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL); });
+    {
+        const gp::RectF p = next(L"Your settings", L"Keep a copy, or use one from another PC", 3 * 88 + 2 * 8);
+        Button(gr, gp::RectF(p.X, p.Y, 88, kControl), L"Folder", [] { ShellExecuteW(g.hwnd, L"open", ConfigDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL); }, 0, nullptr, L"Opens the folder Rads saves them in.");
+        Button(gr, gp::RectF(p.X + 96, p.Y, 88, kControl), L"Export", [] { ExportSettings(); }, 0, nullptr, L"Saves everything in one file.");
+        Button(gr, gp::RectF(p.X + 192, p.Y, 88, kControl), L"Import", [] { ImportSettings(); }, 0, nullptr, L"Uses the settings from such a file. It asks first.");
+    }
     Button(gr, next(L"Help and hotkeys", L"Ctrl+K searches everything", 120), L"Show", [] { ShowAbout(); });
     Button(gr, next(L"Exit Rads", L"Closing the window only hides it. Colors stay on if Power is on", 120), L"Exit", [] { DestroyWindow(g.hwnd); }, 2);
     Footer(gr);
@@ -3312,11 +3658,14 @@ std::vector<Found> SearchResults() {
         { L"Windhawk", L"Page", L"optimize mods taskbar themes", -1, [] { GoTo(P_OPTIMIZE, &g.optTab, 2); } },
         { L"Settings", L"Page", L"display folder exit", -1, [] { GoTo(P_SETTINGS, &g.setTab, 0); } },
         { L"Themes", L"Page", L"look rads reactor hazmat", -1, [] { GoTo(P_SETTINGS, &g.setTab, 1); } },
+        { L"Hotkeys", L"Page", L"settings keys shortcuts rebind", -1, [] { GoTo(P_SETTINGS, &g.setTab, 2); } },
         { L"Power", L"Switch", L"on off", g.cfg.enabled, [] { ToggleEnabled(); } },
         { L"Show crosshair", L"Switch", L"overlay", g.cfg.crosshair.enabled, [] { ToggleCrosshair(); } },
         { L"Show FPS", L"Switch", L"overlay counter", g.cfg.fps.enabled, [] { ToggleFps(); } },
+        { L"Hide crosshair while aiming", L"Switch", L"overlay right click ads", g.cfg.crosshair.hideOnAim, [] { g.cfg.crosshair.hideOnAim = !g.cfg.crosshair.hideOnAim; UpdateCrosshair(); ScheduleSave(); } },
+        { L"Frame times", L"Switch", L"overlay fps graph stutter", g.cfg.fps.frameTimes, [] { g.cfg.fps.frameTimes = !g.cfg.fps.frameTimes; UpdateFps(); ScheduleSave(); } },
         { L"Auto-switch game configs", L"Switch", L"", g.cfg.autoSwitch, [] { ToggleAutoSwitch(); } },
-        { L"Change the holo", L"Switch", L"holosight rust color", g.cfg.holo.enabled, [] { g.cfg.holo.enabled = !g.cfg.holo.enabled; Sync(); ScheduleSave(); } },
+        { L"Change the holo", L"Switch", L"holosight rust color", g.cfg.holo.enabled, [] { ToggleHolo(); } },
         { L"Control my lights", L"Switch", L"rgb led", g.cfg.rgb.enabled, [] { g.cfg.rgb.enabled = !g.cfg.rgb.enabled; RgbChanged(); PollRgb(); } },
         { L"Start with Windows", L"Switch", L"startup", g.startup, [] { ToggleStartup(); } },
         { L"Animations", L"Switch", L"motion", g.cfg.animations, [] { g.cfg.animations = !g.cfg.animations; UpdateMotion(); ScheduleSave(); } },
@@ -3326,6 +3675,10 @@ std::vector<Found> SearchResults() {
         { L"Allow stronger colors", L"Action", L"fix gamma unlock", -1, [] { UnlockGammaRange(); } },
         { L"Make a restore point", L"Action", L"backup undo", -1, [] { GoTo(P_OPTIMIZE, &g.optTab, 0); MakeRestorePoint(); } },
         { L"Clean temp files", L"Action", L"disk space delete", -1, [] { GoTo(P_OPTIMIZE, &g.optTab, 0); CleanTempFiles(); } },
+        { L"Copy crosshair code", L"Action", L"share", -1, [] { GoTo(P_CROSS); CopyCrosshair(); } },
+        { L"Paste crosshair code", L"Action", L"share import", -1, [] { GoTo(P_CROSS); PasteCrosshair(); } },
+        { L"Export your settings", L"Action", L"backup save file", -1, [] { GoTo(P_SETTINGS, &g.setTab, 0); ExportSettings(); } },
+        { L"Import settings", L"Action", L"backup load file", -1, [] { GoTo(P_SETTINGS, &g.setTab, 0); ImportSettings(); } },
         { L"Help and hotkeys", L"Action", L"keys shortcuts about", -1, [] { ShowAbout(); } },
     };
     for (int i = 0; i < (int)g.cfg.profiles.size(); ++i)
@@ -3877,7 +4230,9 @@ void RedrawMoving() {
 
 void SetPage(Page p) {
     HideTip();
+    StopHotkeyEdit();
     g.page = p;
+    if (g.cfg.lastPage != p) { g.cfg.lastPage = p; ScheduleSave(); }        // the next start opens it again
     g.startup = IsStartupEnabled();
     g.jobResult.clear();
     if (p == P_OPTIMIZE) RefreshOptimize();
@@ -4059,6 +4414,7 @@ bool OnKey(WPARAM vk, bool repeat) {
         Redraw();
         return true;
     }
+    if (g.hotkeyEdit >= 0) { if (!repeat) CaptureHotkey((unsigned)vk); return true; }
     if (ctrl && vk == 'K') { if (!repeat) OpenSearch(); return true; }
     if (g.search && !g.pending.active && g.dialogs.empty()) {
         if (vk == VK_ESCAPE) CloseSearch();
@@ -4091,6 +4447,7 @@ bool OnKey(WPARAM vk, bool repeat) {
 void OnLButtonDown(float x, float y) {
     if (IntroRunning()) { StopIntro(); StartPage(false); ShowEdits(); Redraw(); return; }      // a click skips the opening
     HideTip();
+    StopHotkeyEdit();
     SetFocus(g.hwnd);
     const int idx = HitIndexAt(x, y);
     SetRing(idx < 0 ? g.focusId : g.hits[(size_t)idx].id, false);
@@ -4217,16 +4574,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         CreateUi();
         RefreshEditor();
         TrayAdd();
-        RegisterHotKey(hwnd, HK_TOGGLE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'V');
-        RegisterHotKey(hwnd, HK_CROSS, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'X');
-        RegisterHotKey(hwnd, HK_FPS, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'F');
-        for (int i = 0; i < 9; ++i) RegisterHotKey(hwnd, HK_PROFILE1 + i, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, '1' + i);
+        RegisterHotkeys();
         g.hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, OnWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
         SetTimer(hwnd, TIMER_KEEPALIVE, 2000, nullptr);
         SetTimer(hwnd, TIMER_POLL, 1000, nullptr);
         g.rgb.Start([] { PostMessageW(g.hwnd, WM_APP_RGB, 0, 0); });
-        SetPage(P_HOME);
+        SetPage(g.cfg.lastPage > 0 && g.cfg.lastPage < P_COUNT ? (Page)g.cfg.lastPage : P_HOME);
         Sync(true);
+        WarmHolo();
         if (g.cfg.fps.enabled) StartFps(false);              // no permission prompt while Windows starts
         return 0;
 
@@ -4342,6 +4697,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_KEYDOWN:
         if (OnKey(wp, (lp & 0x40000000) != 0)) return 0;
+        break;
+
+    case WM_SYSKEYDOWN:                                      // keys with Alt, and F10
+        if (g.hotkeyEdit < 0) break;
+        if (!(lp & 0x40000000)) CaptureHotkey((unsigned)wp);
+        return 0;
+
+    case WM_SYSCHAR:
+        if (wp != VK_SPACE) return 0;                        // there is no menu, so Windows would only beep
         break;
 
     case WM_KEYUP:
@@ -4485,6 +4849,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         OnFanStatus();
         return 0;
 
+    case WM_APP_SOUND: {                                     // Windows plays on another output now, like a headset that was plugged in
+        const int moved = MoveSound(g.output.id, g.sound);
+        RefreshBass();
+        if (moved == BASS_DENIED) ApplyBass(false);
+        if (g.page == P_BASS) Redraw();
+        return 0;
+    }
+
     case WM_APP_SHOW:
         ShowMain();
         return 0;
@@ -4499,10 +4871,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_TIMER:
-        if (wp == TIMER_SAVE) { KillTimer(hwnd, TIMER_SAVE); SaveConfig(g.cfg); }
+        if (wp == TIMER_SAVE) { KillTimer(hwnd, TIMER_SAVE); SaveNow(); }
         else if (wp == TIMER_KEEPALIVE) {
-            if (g.cfg.enabled) g.engine.Reassert();
+            g.engine.Reassert();                             // also with Power off: the driver may still owe the old values
+            KeepOriginals();
+            UpdateCrosshair();                               // the game's window may have moved
             g.overlay.KeepOnTop();
+            if (g.trayMissing) { TrayAdd(); UpdateStatus(); }
         }
         else if (wp == TIMER_POLL) {
             OnForeground();
@@ -4510,12 +4885,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g.page == P_OPTIMIZE && g.job.empty() && UiVisible() && GetTickCount64() - g.optChecked > 4000) { RefreshOptimize(); Redraw(); }
             if (g.page == P_BASS && g.dragSlider < 0 && !g.keySlide && UiVisible() && GetTickCount64() - g.bassChecked > 4000) { RefreshBass(); Redraw(); }
             if (const int now = g.fps.Now(); g.page == P_FPS && now != g.fpsShown) { g.fpsShown = now; Redraw(); }
-            if (const int now = g.holo.Now(); g.page == P_RUST && !g.rustTab && now != g.holoShown) { g.holoShown = now; Redraw(); }
+            if (const int now = HoloState(); g.page == P_RUST && !g.rustTab && now != g.holoShown) { g.holoShown = now; Redraw(); }
             if (g.cfg.gfx.pending && g.dragSlider < 0 && !RustRunning()) ApplyGfx();
             else if (g.page == P_RUST && g.rustTab && g.dragSlider < 0 && UiVisible() && GetTickCount64() - g.gfxChecked > 3000) { RefreshGfx(); Redraw(); }
         }
         else if (wp == TIMER_FPS) UpdateFps();
         else if (wp == TIMER_AIM) UpdateHolo();
+        else if (wp == TIMER_CROSS) { if (AimHeld() != g.crossAim) UpdateCrosshair(); }
         else if (wp == TIMER_TIP) ShowTip();
         else if (wp == TIMER_ANIM) {
             if (FramesWanted() || BreathingWanted()) RedrawMoving();
@@ -4529,6 +4905,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_ACTIVATE:
         HideTip();
+        if (LOWORD(wp) == WA_INACTIVE) StopHotkeyEdit();
         PostMessageW(hwnd, WM_APP_FG, 0, 0);
         break;
 
@@ -4542,7 +4919,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_POWERBROADCAST:
-        if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) { Sync(true); g.rgb.ReapplySoon(); g.fans.Reapply(); }
+        if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) { g.engine.RefreshHardware(); Sync(true); g.rgb.ReapplySoon(); g.fans.Reapply(); }
         return TRUE;
 
     case WM_CLOSE:
@@ -4568,10 +4945,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         StopIntro();
         KillTimer(hwnd, TIMER_SAVE);
         if (g.hook) UnhookWinEvent(g.hook);
-        UnregisterHotKey(hwnd, HK_TOGGLE);
-        UnregisterHotKey(hwnd, HK_CROSS);
-        UnregisterHotKey(hwnd, HK_FPS);
-        for (int i = 0; i < 9; ++i) UnregisterHotKey(hwnd, HK_PROFILE1 + i);
+        ReleaseHotkeys();
+        StopWatchingSound();
         ShutdownEngine();
         Shell_NotifyIconW(NIM_DELETE, &g.nid);
         PostQuitMessage(0);
@@ -4626,6 +5001,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
         }
     }
 
+    FpsCleanUp();                                            // what a crashed copy left behind
+
     g.inst = inst;
     g.dpi = GetDpiForSystem();
     g.sc = g.dpi / 96.0f;
@@ -4647,18 +5024,22 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     g.fIconSm  = MakeFont(L"Segoe Fluent Icons", 12.0f, gp::FontStyleRegular);
     g.fIconBig = MakeFont(L"Segoe Fluent Icons", 44.0f, gp::FontStyleRegular);
 
-    if (!LoadConfig(g.cfg) || g.cfg.profiles.empty()) {
+    if (!LoadConfig(g.cfg, &g.notice) || g.cfg.profiles.empty()) {
         SeedDefaults(g.cfg);
-        SaveConfig(g.cfg);
+        SaveNow();
     }
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);     // the sound settings need it
+    SetSoundDir(ConfigDir());                                // the user's own sound values are kept there until they are put back
     UpdateOldBass();
+    g.sound.strength = g.cfg.footsteps;
     g.base = std::make_unique<gp::Matrix>();
     UpdateMotion();
     ApplyTheme(FindTheme(g.cfg.theme), false);
     // If it was ON last time (clean exit or crash), the screen still shows our colors, so the
-    // "original" state to restore on Off is the plain driver default, not what is on screen now.
-    g.engine.Init(g.cfg.enabled || g.cfg.leftApplied);
+    // "original" state to restore on Off is what was noted then, or else the plain driver default, not what is on screen now.
+    RecoverModes(KeptOriginals(L"Mode"));                    // a game's resolution that a crash left behind
+    const bool noted = g.engine.LoadOriginals(KeptOriginals(L"Original"));
+    g.engine.Init(noted || g.cfg.enabled || g.cfg.leftApplied);
     SetStretch(g.cfg.stretchRes);
 
     g.iconBig = MakeIcon(GetSystemMetrics(SM_CXICON));
@@ -4682,6 +5063,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     if (!hwnd) return 1;
     SetPropW(hwnd, kStampProp, BuildStamp());
     if (IsStartupEnabled()) SetStartupEnabled(true);        // the exe may have a new name or place
+    RefreshBass();
+    WatchSoundOutput(hwnd, WM_APP_SOUND);
 
     if (!g.startHidden) ShowMain();
     PostMessageW(hwnd, WM_APP_FG, 0, 0);
