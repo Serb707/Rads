@@ -12,6 +12,8 @@ using Microsoft::WRL::ComPtr;
 namespace {
 const wchar_t* const kClass = L"SerbiaWareHoloRemap";
 
+constexpr LONGLONG kAimMs = 2;          // how often it looks at the right mouse button
+
 struct Area { int x = 0, y = 0, size = 0, height = 0; bool operator==(const Area&) const = default; };     // screen pixels
 
 double Ms() {
@@ -36,10 +38,10 @@ bool Patch(HWND game, Area& a) {
 // Everything that lives on the graphics card of one display.
 class Screen {
 public:
-    enum Result { Same, New, Lost };
+    enum Result { Same, New, Lost, Wrong };
 
     // Off = it worked, otherwise why it didn't.
-    HoloRemap::State Open(const Area& a, HWND window) {
+    HoloRemap::State Open(const Area& a, HWND window, HANDLE stop) {
         Close();
         ComPtr<IDXGIFactory2> factory;
         if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return HoloRemap::NoCapture;
@@ -51,7 +53,7 @@ public:
                 DXGI_OUTPUT_DESC d{};
                 output->GetDesc(&d);
                 if (d.Monitor != want) continue;
-                if (d.Rotation > DXGI_MODE_ROTATION_IDENTITY) return HoloRemap::NoCapture;
+                if (d.Rotation > DXGI_MODE_ROTATION_IDENTITY) return HoloRemap::Rotated;
                 rc_ = d.DesktopCoordinates;
                 DEVMODEW mode{};
                 mode.dmSize = sizeof(mode);
@@ -65,7 +67,7 @@ public:
         ComPtr<IDXGIOutput1> one;
         ComPtr<IDXGIDevice1> dxgi;
         if (FAILED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &device_, nullptr, &context_))
-            || FAILED(device_.As(&dxgi)) || FAILED(found.As(&one)) || !shader_.Create(device_.Get(), context_.Get())) { Close(); return HoloRemap::NoCapture; }
+            || FAILED(device_.As(&dxgi)) || FAILED(found.As(&one)) || FAILED(one->DuplicateOutput(device_.Get(), &dup_))) { Close(); return HoloRemap::NoCapture; }
         if (FAILED(dxgi->SetGPUThreadPriority(7))) dxgi->SetGPUThreadPriority(5);          // so a busy game doesn't hold up this small job
         dxgi->SetMaximumFrameLatency(1);
         const DXGI_SWAP_CHAIN_DESC1 s{ (UINT)a.size, (UINT)a.size, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, { 1, 0 }, DXGI_USAGE_RENDER_TARGET_OUTPUT, 2,
@@ -73,8 +75,9 @@ public:
         if (FAILED(factory->CreateSwapChainForComposition(device_.Get(), &s, nullptr, &chain_))
             || FAILED(DCompositionCreateDevice(dxgi.Get(), IID_PPV_ARGS(&comp_))) || FAILED(comp_->CreateTargetForHwnd(window, TRUE, &target_))
             || FAILED(comp_->CreateVisual(&visual_)) || FAILED(visual_->SetContent(chain_.Get())) || FAILED(target_->SetRoot(visual_.Get())) || FAILED(comp_->Commit())
-            || !shader_.SetSize(a.size, a.height) || FAILED(one->DuplicateOutput(device_.Get(), &dup_))) { Close(); return HoloRemap::NoCapture; }
+            || !shader_.Create(device_.Get(), context_.Get(), stop) || !shader_.SetSize(a.size, a.height)) { Close(); return HoloRemap::NoCapture; }
         size_ = a.size;
+        wrong_ = drawn_ = 0;
         return HoloRemap::Off;
     }
 
@@ -91,6 +94,8 @@ public:
         D3D11_TEXTURE2D_DESC d{};
         const bool good = SUCCEEDED(res.As(&tex));
         if (good) tex->GetDesc(&d);
+        if (d.Format == DXGI_FORMAT_B8G8R8A8_UNORM) wrong_ = 0;
+        else if (++wrong_ >= 5) { dup_->ReleaseFrame(); return Wrong; }       // one can happen, this many means it stays like that
         if (good && d.Format == DXGI_FORMAT_B8G8R8A8_UNORM && (info.LastPresentTime.QuadPart || any)) {
             const UINT l = (UINT)(a.x - rc_.left), t = (UINT)(a.y - rc_.top);
             const D3D11_BOX box{ l, t, 0, l + a.size, t + a.size, 1 };
@@ -114,8 +119,13 @@ public:
         if (gap_ > 70 || gap_ <= 0) shader_.Forget();
         shader_.Draw(look, to.Get(), (float)std::clamp(refreshMs_ / std::max(gap_, 1.0), 0.0, 1.0));
         if (FAILED(chain_->Present(0, 0))) { Close(); return false; }
+        ++drawn_;
         return true;
     }
+
+    // The graphics driver prepares its things during the first few pictures, which says nothing about the rest.
+    bool Settled() const { return drawn_ > 8; }
+    bool GpuTime(double& ms) { return shader_.GpuTime(ms); }
 
     // An empty picture, so the next aim doesn't start with what was left from this one.
     void Clear() {
@@ -149,7 +159,7 @@ private:
     ComPtr<IDCompositionVisual> visual_;
     HoloShader shader_;
     RECT rc_{};
-    int size_ = 0;
+    int size_ = 0, wrong_ = 0, drawn_ = 0;
     LONGLONG when_ = 0;
     double gap_ = 0, refreshMs_ = 7;
     const double perMs_ = [] { LARGE_INTEGER q; QueryPerformanceFrequency(&q); return 1000.0 / q.QuadPart; }();
@@ -172,6 +182,8 @@ HWND MakeWindow() {
 void HoloRemap::Update(HWND game, const HoloLook& look, bool aimOnly) {
     {
         std::lock_guard l(lock_);
+        // Not the filter, which comes and goes with the color profile.
+        if (look.color != look_.color || look.rgb != look_.rgb || look.strength != look_.strength || look.thick != look_.thick || aimOnly != aimOnly_) ClearProblem();
         game_ = game;
         look_ = look;
         aimOnly_ = aimOnly;
@@ -181,6 +193,7 @@ void HoloRemap::Update(HWND game, const HoloLook& look, bool aimOnly) {
     if (!stop_) return;
     state_ = Waiting;
     stats_ = {};
+    cost_ = {};
     thread_ = std::thread([this] { Run(); });
 }
 
@@ -191,6 +204,14 @@ void HoloRemap::Stop() {
     state_ = Off;
 }
 
+HoloRemap::Cost HoloRemap::Measured() {
+    std::lock_guard l(lock_);
+    Cost c = cost_;
+    c.cpuAverageMs /= std::max(c.frames, 1);
+    c.gpuAverageMs /= std::max(c.gpuFrames, 1);
+    return c;
+}
+
 // Asks Windows to let our small jobs go before the game's big ones on the graphics card. Needs no admin rights.
 static void GoFirst() {
     using Set = LONG(WINAPI*)(HANDLE, int);
@@ -199,6 +220,7 @@ static void GoFirst() {
 }
 
 void HoloRemap::Run() {
+    Warm();
     GoFirst();
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
@@ -206,20 +228,32 @@ void HoloRemap::Run() {
     // Without this the next picture would have our own patch in it (needs Windows 10 2004).
     if (!window || !SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE)) {
         if (window) DestroyWindow(window);
-        state_ = OldWindows;
+        state_ = problem_ = OldWindows;
         return;
     }
+    // Windows rounds a normal wait of 2 ms up to about 15. This timer keeps to it (needs Windows 10 1803).
+    const HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE | SYNCHRONIZE);
     Screen screen;
     Area last;
     bool shown = false, fresh = true;      // fresh: there is no picture since the last break yet
     HoloLook drawn;
     ULONGLONG lastSeen = 0, onTop = 0, aimed = 0;
+    int failed = 0;                        // how often in a row there was no picture to get
     auto hide = [&] {
         if (shown) { screen.Clear(); ShowWindow(window, SW_HIDE); }
         shown = false;
         fresh = true;
     };
     auto rest = [&](State s, DWORD ms) { hide(); state_ = s; WaitForSingleObject(stop_, ms); };
+    auto restForAim = [&] {
+        LARGE_INTEGER due;
+        due.QuadPart = -kAimMs * 10000;
+        if (!timer || !SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) { rest(Waiting, (DWORD)kAimMs); return; }
+        hide();
+        state_ = Waiting;
+        const HANDLE either[] = { stop_, timer };
+        WaitForMultipleObjects(2, either, FALSE, INFINITE);
+    };
 
     while (WaitForSingleObject(stop_, 0) != WAIT_OBJECT_0) {
         MSG m;
@@ -235,7 +269,11 @@ void HoloRemap::Run() {
         if (!Patch(game, a)) { rest(Waiting, 60); continue; }
         if (!screen.Ready(a)) {
             hide();
-            const State why = screen.Open(a, window);
+            const State why = screen.Open(a, window, stop_);
+            if (WaitForSingleObject(stop_, 0) == WAIT_OBJECT_0) break;
+            // Right after the display mode changed there is no picture for a moment, that isn't worth remembering.
+            failed = why == NoCapture ? failed + 1 : 0;
+            if (why != NoCapture || failed > 1) problem_ = why;       // Off if it worked
             if (why != Off) { rest(why, 700); continue; }
         }
         if (!(a == last)) {
@@ -245,10 +283,12 @@ void HoloRemap::Run() {
         }
         // The sight takes a moment to go down after the button is let go.
         if (GetAsyncKeyState(VK_RBUTTON) & 0x8000) aimed = GetTickCount64();
-        if (aimOnly && (!aimed || GetTickCount64() - aimed > 350)) { rest(Waiting, 2); continue; }
+        if (aimOnly && (!aimed || GetTickCount64() - aimed > 350)) { restForAim(); continue; }
 
         const Screen::Result got = screen.Take(a, fresh);
         if (got == Screen::Lost) { rest(Waiting, 100); continue; }
+        if (got == Screen::Wrong) { problem_ = NoCapture; rest(NoCapture, 100); continue; }
+        if (got == Screen::New && problem_ == NoCapture) problem_ = Off;
         // Nothing new. After a break the last picture is an old one, so wait for the next instead of showing that.
         if (got == Screen::Same && (fresh || look == drawn)) continue;
         const double t0 = Ms();
@@ -271,7 +311,15 @@ void HoloRemap::Run() {
         stats_.shown += shown;
         stats_.totalMs += took;
         stats_.worstMs = std::max(stats_.worstMs, took);
+        double gpu = 0;
+        const bool timed = screen.GpuTime(gpu);
+        if (!screen.Settled()) continue;
+        ++cost_.frames;
+        cost_.cpuAverageMs += took;
+        cost_.cpuWorstMs = std::max(cost_.cpuWorstMs, took);
+        if (timed) { ++cost_.gpuFrames; cost_.gpuAverageMs += gpu; cost_.gpuWorstMs = std::max(cost_.gpuWorstMs, gpu); }
     }
+    if (timer) CloseHandle(timer);
     screen.Close();
     DestroyWindow(window);
 }

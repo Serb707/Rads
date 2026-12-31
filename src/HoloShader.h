@@ -22,7 +22,10 @@ struct HoloLook {
 class HoloShader {
 public:
     static int SizeFor(int screenHeight);                               // side of the square
-    bool Create(ID3D11Device* device, ID3D11DeviceContext* context);
+    // Compiles the shaders once for the whole program, on a quiet background thread. Returns at once, call it as often as you like.
+    static void Warm();
+    // Waits for that if it isn't done yet. False if it failed or stop was set meanwhile.
+    bool Create(ID3D11Device* device, ID3D11DeviceContext* context, HANDLE stop = nullptr);
     bool SetSize(int size, int screenHeight);
     ID3D11Texture2D* Input() const { return in_.Get(); }                // BGRA, size x size: put the picture here
     // lead: how many pictures later this one is seen. The reticle is drawn where it will be by then.
@@ -30,10 +33,13 @@ public:
     void Forget() { known_ = false; }                                   // the next picture doesn't follow the last one
     // How many pixels clearly had the reticle's color, a picture or two ago. -1 = not known yet.
     int Seen();
+    // How long the graphics card took for one of the last pictures, once for each one measured. False = nothing new. Never waits.
+    bool GpuTime(double& ms);
 
 private:
     template <class T> using Ptr = Microsoft::WRL::ComPtr<T>;
     struct Layer { Ptr<ID3D11Texture2D> tex; Ptr<ID3D11RenderTargetView> to; Ptr<ID3D11ShaderResourceView> from; };
+    struct Clock { Ptr<ID3D11Query> valid, from, to; bool asked = false; };
     void Pass(ID3D11PixelShader* ps, ID3D11RenderTargetView* to, std::initializer_list<ID3D11ShaderResourceView*> from);
     Ptr<ID3D11Device> device_;
     Ptr<ID3D11DeviceContext> context_;
@@ -41,6 +47,8 @@ private:
     Ptr<ID3D11PixelShader> clean_, split_, count_, marks_, where_, pace_, widenX_, widenY_, mix_;
     Ptr<ID3D11Buffer> settings_;
     Ptr<ID3D11Query> query_;
+    Clock clocks_[4];
+    unsigned drawn_ = 0;
     Ptr<ID3D11Texture2D> in_;
     Ptr<ID3D11ShaderResourceView> inView_;
     Layer cleaned_, parts_, dummy_, marked_, place_, moved_, before_, wideX_, wideY_;
