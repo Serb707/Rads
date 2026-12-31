@@ -11,7 +11,7 @@ folder, the Desktop and a shareable zip.
 
 ## Is it safe?
 
-Rads isn't malware, and you don't have to take our word for it: all of its own source code is in this repository, and `build.bat`
+Rads isn't malware, but some scanners do flag it (see the results below). You don't have to take our word for it: all of its own source code is in this repository, and `build.bat`
 builds the app from it.
 
 **What Rads doesn't do**
@@ -32,6 +32,29 @@ builds the app from it.
 * **Windows settings**: starting with Windows and the tweaks change the registry. You choose each one, and the tweaks save the old
   values so you can undo them.
 
+**VirusTotal results for version 1.0.0**
+
+On December 31, 2026, 5 of 66 scanners flagged `Rads.exe` and 61 found nothing
+([full report](https://www.virustotal.com/gui/file/bdda105af1865b13a875fb55048a54d79b6dca8dfd42814876732bb40a7dfd18)).
+
+| Scanner | What it says |
+|---|---|
+| Microsoft | `Trojan:Win32/Wacatac.B!ml` |
+| CrowdStrike Falcon | `Win/malicious_confidence_60% (D)` |
+| SecureAge | `Malicious` |
+| Tamiza | `ML:Win64/Generic.T5` |
+| Trapmine | `Suspicious.low.ml.score` |
+
+We believe these are false alarms. The names are general ones and don't point to a specific known virus, and several are marked "ml", for
+machine learning: a guess from what the file looks like. A new, unsigned exe with other programs packed inside looks suspicious to that kind of check.
+Three of the main programs packed inside have clean reports of their own: [OpenRGB](https://www.virustotal.com/gui/file/e26ae71162795a8abcfb90c05c1572a00ba06ca63b886aca57392a0138963b1e)
+(0 of 57), the [PawnIO setup](https://www.virustotal.com/gui/file/1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032) (0 of 70) and
+[LibreHardwareMonitorLib](https://www.virustotal.com/gui/file/6ebc194316536ba61af5be24508ad9fcbb2ecc685e716c12e787c79530f66bf0) (0 of 69).
+
+Because Microsoft is one of the five, Microsoft Defender may block or remove Rads on your PC. If you aren't sure, don't turn your
+antivirus off for it: read the source, build it yourself, or wait for a version that isn't flagged.
+
+<img src="docs/virustotal-1.0.0.jpg" width="360" alt="VirusTotal: 5 of 66 scanners flagged Rads.exe"> <img src="docs/virustotal-1.0.0-warnings.jpg" width="360" alt="The five scanners and what they say">
 **Check it yourself**
 
 Each release lists the SHA-256 of its files. Compare it with your download:
