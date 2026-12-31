@@ -11,7 +11,7 @@ HOW TO START
 3. On the Home page press the big POWER circle. It stays on (even with the window closed)
    until you press it again.
 
-HOTKEYS (work in-game)
+HOTKEYS (work in-game, change them in Settings > Hotkeys)
   Ctrl+Alt+V        power on / off
   Ctrl+Alt+X        crosshair on / off
   Ctrl+Alt+F        FPS counter on / off (Windows asks for permission)
@@ -21,7 +21,7 @@ GOOD TO KNOW
 * This app injects nothing into games. It uses normal Windows display settings and a separate
   click-through window for the crosshair (shows in windowed/borderless, not exclusive fullscreen).
 * Closing the window keeps it in the tray (bottom-right). Use Settings > Exit to quit.
-* Strong brightness/contrast rejected? Settings > Unlock full gamma range (needs admin + restart).
+* Strong brightness/contrast rejected? Settings > Fix colors (needs admin + restart).
 * Stretched resolutions: only resolutions your graphics driver lists. Add others (e.g. 1440x1080)
   in AMD Software or NVIDIA Control Panel first.
 * Hardware, Lights: everything is built in, nothing else to install. Close other RGB software
@@ -39,7 +39,7 @@ GOOD TO KNOW
   approved it: using it online is your own call.
 * Sound: Footsteps & headshots makes quiet sounds much louder and holds gunfire back. Start with your
   volume low, and turn it off for music and calls. Bass boost is for music: it hides footsteps. On
-  Windows 11 there is nothing to install. Both stay on when this app is closed; choose Off to stop.
+  Windows 11 there is nothing to install. Both stay on when this app is closed; choose Off to stop. They follow you when you switch to another headset.
 * Optimize tab: Windows tweaks that can each be switched off again, and a guide to Windhawk, a separate
   free program with mods for the taskbar, Start menu and more.
 * Settings, Look: three themes, and switches for the animations and the startup sound (a Geiger
