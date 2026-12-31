@@ -50,16 +50,100 @@ std::wstring ConfigDir() {
 
 std::wstring ConfigPath() { return ConfigDir() + L"\\profiles.ini"; }
 
-static std::wstring ReadStr(const std::wstring& file, const std::wstring& sec, const wchar_t* key, const wchar_t* def) {
+constexpr int kMaxEntries = 1000;   // profiles, and games
+
+// A settings file. It is held open while it is read, so that nothing can change it halfway.
+struct Ini {
+    std::wstring file;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    bool bad = false;               // a value wasn't what it should be; only an import cares
+    explicit Ini(std::wstring path) : file(std::move(path)) {}
+    Ini(const Ini&) = delete;
+    ~Ini() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+};
+
+static std::wstring ReadStr(const Ini& f, const std::wstring& sec, const wchar_t* key, const wchar_t* def) {
     std::wstring buf(8192, L'\0');
-    DWORD n = GetPrivateProfileStringW(sec.c_str(), key, def, buf.data(), (DWORD)buf.size(), file.c_str());
+    DWORD n = GetPrivateProfileStringW(sec.c_str(), key, def, buf.data(), (DWORD)buf.size(), f.file.c_str());
+    if (n == buf.size() - 1) {      // a gamma ramp can be longer than that
+        buf.resize(65536);
+        n = GetPrivateProfileStringW(sec.c_str(), key, def, buf.data(), (DWORD)buf.size(), f.file.c_str());
+    }
     buf.resize(n);
     return buf;
 }
 
-static int ReadInt(const std::wstring& file, const std::wstring& sec, const wchar_t* key, int def) {
-    std::wstring s = ReadStr(file, sec, key, L"");
-    return s.empty() ? def : _wtoi(s.c_str());
+static int ReadInt(Ini& f, const std::wstring& sec, const wchar_t* key, int def) {
+    std::wstring s = ReadStr(f, sec, key, L"");
+    if (s.empty()) return def;
+    wchar_t* end = nullptr;
+    wcstol(s.c_str(), &end, 10);
+    if (end == s.c_str() || *end) f.bad = true;
+    return _wtoi(s.c_str());
+}
+
+static unsigned ReadColor(Ini& f, const wchar_t* sec, const wchar_t* def) {
+    const std::wstring s = ReadStr(f, sec, L"Color", def);
+    wchar_t* end = nullptr;
+    const unsigned long v = wcstoul(s.c_str(), &end, 16);
+    if (end == s.c_str() || *end) f.bad = true;
+    return (unsigned)v & 0xFFFFFF;
+}
+
+static bool ReadBool(Ini& f, const wchar_t* sec, const wchar_t* key, bool def) { return ReadInt(f, sec, key, def) != 0; }
+
+bool ValidHotkey(const Hotkey& k) {
+    if (!k.key) return true;
+    if (k.key > 0xFE || k.mods > 15) return false;
+    const bool alone = (k.key >= VK_NUMPAD0 && k.key <= VK_F24) || k.key == VK_PAUSE || k.key == VK_SCROLL || k.key == VK_INSERT;
+    return alone || (k.mods & (MOD_ALT | MOD_CONTROL | MOD_WIN)) != 0;
+}
+
+static Hotkey ReadHotkey(Ini& f, const std::wstring& name, const Hotkey& def) {
+    const int mods = ReadInt(f, L"Hotkeys", (name + L"Mods").c_str(), (int)def.mods), key = ReadInt(f, L"Hotkeys", (name + L"Key").c_str(), (int)def.key);
+    const Hotkey k{ (unsigned)mods, (unsigned)key };
+    return ValidHotkey(k) ? k : def;
+}
+
+// Every profile and game the file promises is there.
+static bool HasAllEntries(Ini& f) {
+    const std::wstring none = L"\x1";
+    for (int i = 0, n = ReadInt(f, L"General", L"Count", 0); i < n; ++i)
+        if (ReadStr(f, L"Profile" + std::to_wstring(i), L"Name", none.c_str()) == none) return false;
+    const int games = ReadInt(f, L"General", L"GameCount", 0);
+    if (games > kMaxEntries) return false;
+    for (int i = 0; i < games; ++i)
+        if (ReadStr(f, L"Game" + std::to_wstring(i), L"Exe", none.c_str()) == none) return false;
+    return true;
+}
+
+static bool EndsWithNewLine(HANDLE h) {
+    char end[2] = {};
+    DWORD n = 0;
+    LARGE_INTEGER back;
+    back.QuadPart = -2;
+    if (!SetFilePointerEx(h, back, nullptr, FILE_END) || !ReadFile(h, end, 2, &n, nullptr) || n != 2) return false;
+    return end[1] == '\n' || (end[0] == '\n' && !end[1]);   // ANSI or UTF-16
+}
+
+enum class IniState { Missing, Locked, Bad, CutOff, Good };   // CutOff: usable, but the end is missing
+
+static IniState Open(Ini& f) {
+    for (int i = 0; i < 5; ++i) {                             // a virus scanner may have it for a moment
+        if (i) Sleep(40);
+        f.h = CreateFileW(f.file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (f.h != INVALID_HANDLE_VALUE) break;
+        const DWORD e = GetLastError();
+        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return IniState::Missing;
+        if (e != ERROR_SHARING_VIOLATION) break;
+    }
+    if (f.h == INVALID_HANDLE_VALUE) return IniState::Locked;
+    const int n = ReadInt(f, L"General", L"Count", 0);
+    if (n < 1 || n > kMaxEntries) return IniState::Bad;
+    // Files say since version 2 where they end. Older ones are checked for what they should contain.
+    const bool whole = ReadInt(f, L"General", L"Version", 1) >= 2 ? ReadInt(f, L"End", L"Complete", 0) == 1
+                                                                  : EndsWithNewLine(f.h) && HasAllEntries(f);
+    return whole ? IniState::Good : IniState::CutOff;
 }
 
 static std::vector<std::wstring> SplitExes(const std::wstring& s) {
@@ -80,12 +164,9 @@ static std::vector<std::wstring> SplitExes(const std::wstring& s) {
     return out;
 }
 
-bool LoadConfig(AppConfig& cfg) {
-    const std::wstring f = ConfigPath();
-    if (GetFileAttributesW(f.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
-    const int n = ReadInt(f, L"General", L"Count", 0);
-    if (n <= 0) return false;
-
+// Everything in an opened file, limited to what each setting allows.
+static void Parse(Ini& f, AppConfig& cfg) {
+    const int n = std::clamp(ReadInt(f, L"General", L"Count", 0), 1, kMaxEntries);
     cfg.profiles.clear();
     for (int i = 0; i < n; ++i) {
         const std::wstring sec = L"Profile" + std::to_wstring(i);
@@ -108,13 +189,28 @@ bool LoadConfig(AppConfig& cfg) {
     cfg.animations = ReadInt(f, L"General", L"Animations", 1) != 0;
     cfg.startupSound = ReadInt(f, L"General", L"StartupSound", 1) != 0;
     cfg.stretchRes = ReadInt(f, L"General", L"StretchRes", 1) != 0;
+    cfg.lastPage = std::clamp(ReadInt(f, L"General", L"LastPage", 0), 0, 99);
+    cfg.footsteps = std::clamp(ReadInt(f, L"Sound", L"Footsteps", 100), 0, 100);
+
+    const HotkeySettings hk;
+    cfg.hotkeys.power     = ReadHotkey(f, L"Power", hk.power);
+    cfg.hotkeys.crosshair = ReadHotkey(f, L"Crosshair", hk.crosshair);
+    cfg.hotkeys.fps       = ReadHotkey(f, L"Fps", hk.fps);
+    cfg.hotkeys.profiles  = ReadHotkey(f, L"Profiles", hk.profiles);
+    if (const unsigned k = cfg.hotkeys.profiles.key; k && k != '1' && k != VK_NUMPAD1 && k != VK_F1) cfg.hotkeys.profiles = hk.profiles;
+
+    cfg.recovery.clear();
+    for (int i = 0, n2 = std::clamp(ReadInt(f, L"Recovery", L"Count", 0), 0, 256); i < n2; ++i) {
+        const std::wstring key = ReadStr(f, L"Recovery", (L"Key" + std::to_wstring(i)).c_str(), L"");
+        if (!key.empty()) cfg.recovery[key] = ReadStr(f, L"Recovery", (L"Value" + std::to_wstring(i)).c_str(), L"");
+    }
 
     CrosshairSettings& c = cfg.crosshair;
     const CrosshairSettings d{};
     c.enabled     = ReadInt(f, L"Crosshair", L"Enabled", 0) != 0;
     c.onlyInGames = ReadInt(f, L"Crosshair", L"OnlyInGames", 0) != 0;
     c.style       = std::clamp(ReadInt(f, L"Crosshair", L"Style", d.style), 0, 4);
-    c.color       = (unsigned)wcstoul(ReadStr(f, L"Crosshair", L"Color", L"00FF78").c_str(), nullptr, 16) & 0xFFFFFF;
+    c.color       = ReadColor(f, L"Crosshair", L"00FF78");
     c.length      = std::clamp(ReadInt(f, L"Crosshair", L"Length", d.length), 1, 40);
     c.thickness   = std::clamp(ReadInt(f, L"Crosshair", L"Thickness", d.thickness), 1, 10);
     c.gap         = std::clamp(ReadInt(f, L"Crosshair", L"Gap", d.gap), 0, 20);
@@ -122,11 +218,12 @@ bool LoadConfig(AppConfig& cfg) {
     c.circle      = std::clamp(ReadInt(f, L"Crosshair", L"Circle", d.circle), 3, 40);
     c.outline     = std::clamp(ReadInt(f, L"Crosshair", L"Outline", d.outline), 0, 3);
     c.opacity     = std::clamp(ReadInt(f, L"Crosshair", L"Opacity", d.opacity), 10, 100);
+    c.hideOnAim   = ReadBool(f, L"Crosshair", L"HideOnAim", false);
 
     RgbSettings& r = cfg.rgb;
     r.enabled    = ReadInt(f, L"RGB", L"Enabled", 0) != 0;
     r.effect     = std::clamp(ReadInt(f, L"RGB", L"Effect", 0), 0, 3);
-    r.color      = (unsigned)wcstoul(ReadStr(f, L"RGB", L"Color", L"8B5CF6").c_str(), nullptr, 16) & 0xFFFFFF;
+    r.color      = ReadColor(f, L"RGB", L"8B5CF6");
     r.brightness = std::clamp(ReadInt(f, L"RGB", L"Brightness", 100), 0, 100);
     r.speed      = std::clamp(ReadInt(f, L"RGB", L"Speed", 50), 0, 100);
     r.skip.clear();
@@ -137,7 +234,7 @@ bool LoadConfig(AppConfig& cfg) {
         // leds|zone|device name
         const std::wstring v = ReadStr(f, L"RGB", (L"Header" + std::to_wstring(i)).c_str(), L"");
         const size_t a = v.find(L'|'), b = a == std::wstring::npos ? a : v.find(L'|', a + 1);
-        if (b == std::wstring::npos) continue;
+        if (b == std::wstring::npos) { f.bad = true; continue; }
         r.zones.push_back({ v.substr(b + 1), _wtoi(v.c_str() + a + 1), std::clamp(_wtoi(v.c_str()), 0, 2000) });
     }
 
@@ -155,10 +252,11 @@ bool LoadConfig(AppConfig& cfg) {
     cfg.fps.enabled = ReadInt(f, L"FPS", L"Enabled", 0) != 0;
     cfg.fps.corner  = std::clamp(ReadInt(f, L"FPS", L"Corner", fd.corner), 0, 3);
     cfg.fps.size    = std::clamp(ReadInt(f, L"FPS", L"Size", fd.size), 14, 48);
-    cfg.fps.color   = (unsigned)wcstoul(ReadStr(f, L"FPS", L"Color", L"00FF78").c_str(), nullptr, 16) & 0xFFFFFF;
+    cfg.fps.color   = ReadColor(f, L"FPS", L"00FF78");
     cfg.fps.low     = ReadInt(f, L"FPS", L"Low", 0) != 0;
     cfg.fps.panel   = ReadInt(f, L"FPS", L"Box", 1) != 0;
     cfg.fps.fullscreenOnly = ReadInt(f, L"FPS", L"FullscreenOnly", 0) != 0;
+    cfg.fps.frameTimes = ReadBool(f, L"FPS", L"FrameTimes", false);
     cfg.gfx.level   = std::clamp(ReadInt(f, L"RustGraphics", L"Level", 0), 0, 3);
     cfg.gfx.scale   = std::clamp(ReadInt(f, L"RustGraphics", L"Scale", 100), 40, 100);
     cfg.gfx.pending = ReadInt(f, L"RustGraphics", L"Pending", 0) != 0;
@@ -168,7 +266,7 @@ bool LoadConfig(AppConfig& cfg) {
         // percent|manual|fan id
         const std::wstring v = ReadStr(f, L"Fans", (L"Fan" + std::to_wstring(i)).c_str(), L"");
         const size_t a = v.find(L'|'), b = a == std::wstring::npos ? a : v.find(L'|', a + 1);
-        if (b == std::wstring::npos || b + 1 >= v.size()) continue;
+        if (b == std::wstring::npos || b + 1 >= v.size()) { f.bad = true; continue; }
         cfg.fans[v.substr(b + 1)] = { _wtoi(v.c_str() + a + 1) != 0, std::clamp(_wtoi(v.c_str()), 30, 100) };
     }
 
@@ -180,7 +278,7 @@ bool LoadConfig(AppConfig& cfg) {
             for (const auto& e : cfg.profiles[i].exes)
                 if (FindGame(cfg, e) < 0) cfg.games.push_back({ e, cfg.profiles[i].name });
     } else {
-        for (int i = 0; i < ng; ++i) {
+        for (int i = 0; i < std::min(ng, kMaxEntries); ++i) {
             const std::wstring sec = L"Game" + std::to_wstring(i);
             GameConfig gc;
             gc.exe = ReadStr(f, sec, L"Exe", L"");
@@ -195,16 +293,19 @@ bool LoadConfig(AppConfig& cfg) {
         }
     }
     for (auto& p : cfg.profiles) p.exes.clear();
-    return true;
 }
 
-static void Line(std::wstring& o, const wchar_t* k, const std::wstring& v) {
+static void Line(std::wstring& o, const wchar_t* k, std::wstring v) {
+    for (wchar_t& ch : v) if (ch < L' ') ch = L' ';       // a line break would end the value
+    // Windows drops spaces and one pair of quotes around a value: add a pair for it to drop.
+    if (!v.empty() && (v.front() == L' ' || v.back() == L' ' || v.front() == L'"' || v.front() == L'\'')) v = L'"' + v + L'"';
     o += k; o += L'='; o += v; o += L"\r\n";
 }
 
-bool SaveConfig(const AppConfig& cfg) {
+static std::wstring ToText(const AppConfig& cfg) {
     std::wstring o;
     o += L"; Rads profiles\r\n[General]\r\n";
+    Line(o, L"Version", L"2");
     Line(o, L"Count", std::to_wstring(cfg.profiles.size()));
     Line(o, L"Selected", std::to_wstring(cfg.selected));
     Line(o, L"AutoSwitch", cfg.autoSwitch ? L"1" : L"0");
@@ -215,7 +316,29 @@ bool SaveConfig(const AppConfig& cfg) {
     Line(o, L"Animations", cfg.animations ? L"1" : L"0");
     Line(o, L"StartupSound", cfg.startupSound ? L"1" : L"0");
     Line(o, L"StretchRes",cfg.stretchRes ? L"1" : L"0");
+    Line(o, L"LastPage", std::to_wstring(cfg.lastPage));
     Line(o, L"GameCount", std::to_wstring(cfg.games.size()));
+
+    o += L"\r\n[Sound]\r\n";
+    Line(o, L"Footsteps", std::to_wstring(cfg.footsteps));
+
+    o += L"\r\n[Hotkeys]\r\n";
+    auto hotkey = [&](const std::wstring& name, const Hotkey& k) {
+        Line(o, (name + L"Mods").c_str(), std::to_wstring(k.mods));
+        Line(o, (name + L"Key").c_str(), std::to_wstring(k.key));
+    };
+    hotkey(L"Power", cfg.hotkeys.power);
+    hotkey(L"Crosshair", cfg.hotkeys.crosshair);
+    hotkey(L"Fps", cfg.hotkeys.fps);
+    hotkey(L"Profiles", cfg.hotkeys.profiles);
+
+    o += L"\r\n[Recovery]\r\n";
+    Line(o, L"Count", std::to_wstring(cfg.recovery.size()));
+    int ri = 0;
+    for (const auto& [key, value] : cfg.recovery) {
+        Line(o, (L"Key" + std::to_wstring(ri)).c_str(), key);
+        Line(o, (L"Value" + std::to_wstring(ri++)).c_str(), value);
+    }
 
     const CrosshairSettings& c = cfg.crosshair;
     wchar_t hex[16];
@@ -232,6 +355,7 @@ bool SaveConfig(const AppConfig& cfg) {
     Line(o, L"Circle", std::to_wstring(c.circle));
     Line(o, L"Outline", std::to_wstring(c.outline));
     Line(o, L"Opacity", std::to_wstring(c.opacity));
+    Line(o, L"HideOnAim", c.hideOnAim ? L"1" : L"0");
 
     const RgbSettings& r = cfg.rgb;
     swprintf_s(hex, L"%06X", r.color & 0xFFFFFF);
@@ -257,6 +381,7 @@ bool SaveConfig(const AppConfig& cfg) {
     Line(o, L"Low", cfg.fps.low ? L"1" : L"0");
     Line(o, L"Box", cfg.fps.panel ? L"1" : L"0");
     Line(o, L"FullscreenOnly", cfg.fps.fullscreenOnly ? L"1" : L"0");
+    Line(o, L"FrameTimes", cfg.fps.frameTimes ? L"1" : L"0");
     o += L"\r\n[RustGraphics]\r\n";
     Line(o, L"Level", std::to_wstring(cfg.gfx.level));
     Line(o, L"Scale", std::to_wstring(cfg.gfx.scale));
@@ -296,17 +421,140 @@ bool SaveConfig(const AppConfig& cfg) {
         Line(o, L"Refresh", std::to_wstring(gc.resHz));
     }
 
-    const std::wstring path = ConfigPath();
+    o += L"\r\n[End]\r\nComplete=1\r\n";    // must stay last: without it the file was cut off
+    return o;
+}
+
+static bool Fail(std::wstring* error, const std::wstring& text) {
+    if (error) *error = text;
+    return false;
+}
+
+static std::wstring Reason(DWORD code) {
+    wchar_t text[512] = L"";
+    FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, code, 0, text, (DWORD)std::size(text), nullptr);
+    std::wstring s = text;
+    while (!s.empty() && iswspace(s.back())) s.pop_back();
+    return s;
+}
+
+// Writes a new file next to the old one and swaps them once it is really on the disk.
+static bool WriteText(const std::wstring& path, const std::wstring& text, std::wstring* error) {
     const std::wstring tmp = path + L".tmp";
     HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    const wchar_t bom = 0xFEFF;   // UTF-16LE so the *PrivateProfile* APIs read Unicode names
+    if (h == INVALID_HANDLE_VALUE) return Fail(error, L"Couldn't save the settings. " + Reason(GetLastError()));
+    const std::wstring o = L'\xFEFF' + text;    // UTF-16LE so the *PrivateProfile* APIs read Unicode names
+    const DWORD size = (DWORD)(o.size() * sizeof(wchar_t));
     DWORD written = 0;
-    bool ok = WriteFile(h, &bom, sizeof(bom), &written, nullptr) &&
-              WriteFile(h, o.data(), (DWORD)(o.size() * sizeof(wchar_t)), &written, nullptr);
+    bool ok = WriteFile(h, o.data(), size, &written, nullptr) && written == size && FlushFileBuffers(h);
+    DWORD code = ok ? 0 : GetLastError();
     CloseHandle(h);
-    if (!ok) { DeleteFileW(tmp.c_str()); return false; }
-    return MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    if (ok && !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { code = GetLastError(); ok = false; }
+    if (ok) return true;
+    DeleteFileW(tmp.c_str());
+    return Fail(error, L"Couldn't save the settings. " + Reason(code));
+}
+
+static std::wstring BackupPath() { return ConfigDir() + L"\\profiles.bak"; }
+static bool g_unused = false;       // there is a profiles.ini that was not loaded: keep it before it is replaced
+
+// Named after the file's own time, so that trying again doesn't pile up copies.
+static bool KeepCopy(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    SYSTEMTIME t{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a) || !FileTimeToSystemTime(&a.ftLastWriteTime, &t)) return false;
+    wchar_t name[80];
+    swprintf_s(name, L"\\profiles.damaged-%04d%02d%02d-%02d%02d%02d-%03d.ini", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    return CopyFileW(path.c_str(), (ConfigDir() + name).c_str(), TRUE) || GetLastError() == ERROR_FILE_EXISTS;
+}
+
+bool LoadConfig(AppConfig& cfg, std::wstring* note) {
+    if (note) note->clear();
+    const std::wstring path = ConfigPath();
+    AppConfig got;
+    IniState state;
+    {
+        Ini f(path);
+        state = Open(f);
+        if (state == IniState::Good) { Parse(f, got); cfg = std::move(got); g_unused = false; return true; }
+    }
+    g_unused = state != IniState::Missing;
+    {
+        Ini f(BackupPath());
+        if (Open(f) == IniState::Good) {
+            Parse(f, got);
+            cfg = std::move(got);
+            if (note) *note = L"Your settings file couldn't be read, so Rads used its backup. Your very last change may be missing.";
+            return true;
+        }
+    }
+    if (state == IniState::CutOff) {
+        Ini f(path);
+        const IniState again = Open(f);
+        if (again == IniState::CutOff || again == IniState::Good) {
+            Parse(f, got);
+            cfg = std::move(got);
+            if (note) *note = L"Your settings file was incomplete. Rads loaded what was left of it.";
+            return true;
+        }
+    }
+    if (g_unused && note) *note = L"Your settings file couldn't be read, so Rads started with the defaults. The old file is kept in the profiles folder.";
+    return false;
+}
+
+static bool CanSave(const AppConfig& cfg, std::wstring* error) {
+    if (cfg.profiles.empty()) return Fail(error, L"There are no profiles to save.");
+    if (cfg.profiles.size() > (size_t)kMaxEntries || cfg.games.size() > (size_t)kMaxEntries) return Fail(error, L"There are too many profiles or games to save.");
+    return true;
+}
+
+bool SaveConfig(const AppConfig& cfg, std::wstring* error) {
+    if (!CanSave(cfg, error)) return false;
+    const std::wstring path = ConfigPath();
+    IniState state;
+    {
+        Ini f(path);
+        state = Open(f);
+    }
+    if (state == IniState::Good && !g_unused) CopyFileW(path.c_str(), BackupPath().c_str(), FALSE);
+    else if (state != IniState::Missing && !KeepCopy(path))
+        return Fail(error, L"Couldn't save the settings: the old settings file can't be read or copied. Another program may be using it.");
+    if (!WriteText(path, ToText(cfg), error)) return false;
+    g_unused = false;
+    return true;
+}
+
+bool ExportConfig(const AppConfig& cfg, const std::wstring& file, std::wstring* error) {
+    if (!CanSave(cfg, error)) return false;
+    AppConfig c = cfg;
+    c.recovery.clear();             // about this PC right now, not settings
+    c.leftApplied = false;
+    c.gfx.pending = false;
+    return WriteText(file, ToText(c), error);
+}
+
+bool ImportConfig(AppConfig& cfg, const std::wstring& file, std::wstring* error) {
+    wchar_t full[32768];            // Windows looks for a bare name in its own folder
+    const DWORD n = GetFullPathNameW(file.c_str(), (DWORD)std::size(full), full, nullptr);
+    if (!n || n >= std::size(full)) return Fail(error, L"That file can't be found.");
+    Ini f(full);
+    const IniState state = Open(f);
+    if (state == IniState::Missing) return Fail(error, L"That file can't be found.");
+    if (state == IniState::Locked) return Fail(error, L"That file can't be opened. Another program may be using it.");
+    if (state == IniState::Bad) return Fail(error, L"That isn't a Rads settings file.");
+    AppConfig got;
+    if (state == IniState::Good && HasAllEntries(f)) Parse(f, got);
+    else f.bad = true;
+    if (f.bad) return Fail(error, L"That settings file is damaged. Nothing was changed.");
+
+    got.recovery = cfg.recovery;
+    got.leftApplied = cfg.leftApplied;
+    got.gfx.pending = cfg.gfx.pending;
+    std::map<std::wstring, FanSetting> fans = std::move(cfg.fans);   // the entries themselves have to stay, see AppConfig
+    for (const auto& [id, s] : got.fans) fans[id] = s;
+    got.fans = std::move(fans);
+    cfg = std::move(got);
+    return true;
 }
 
 void SeedDefaults(AppConfig& cfg) {

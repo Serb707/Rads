@@ -50,6 +50,7 @@ struct CrosshairSettings {
     int circle = 10;            // circle radius, px
     int outline = 1;            // black outline, px
     int opacity = 100;          // %
+    bool hideOnAim = false;     // hidden while the right mouse button is held
     bool operator==(const CrosshairSettings&) const = default;
 };
 
@@ -105,6 +106,7 @@ struct FpsSettings {
     bool low = false;                 // also the 1% low
     bool panel = true;                // dark box behind it
     bool fullscreenOnly = false;
+    bool frameTimes = false;          // also a line with the time of each frame
     bool operator==(const FpsSettings&) const = default;
 };
 
@@ -113,6 +115,18 @@ struct GfxSettings {
     int level = 0;                    // 0 the player's own, 1 light, 2 potato, 3 ultra potato
     int scale = 100;                  // render resolution, 40..100 %
     bool pending = false;             // waits for Rust to close
+};
+
+// A keyboard shortcut, in the numbers RegisterHotKey takes.
+struct Hotkey {
+    unsigned mods = 0;                // MOD_ALT 1, MOD_CONTROL 2, MOD_SHIFT 4, MOD_WIN 8
+    unsigned key = 0;                 // virtual key; 0 = disabled
+    bool operator==(const Hotkey&) const = default;
+};
+struct HotkeySettings {
+    Hotkey power{ 3, 'V' }, crosshair{ 3, 'X' }, fps{ 3, 'F' };
+    Hotkey profiles{ 3, '1' };        // the first of nine keys in a row: '1', VK_NUMPAD1 or VK_F1
+    bool operator==(const HotkeySettings&) const = default;
 };
 
 struct AppConfig {
@@ -132,13 +146,21 @@ struct AppConfig {
     bool enabled = true;
     bool stretchRes = true;            // lower resolutions fill the screen (GPU scaling), no black bars
     bool leftApplied = false;          // colors were still applied when the app last exited
+    HotkeySettings hotkeys;
+    int footsteps = 100;               // Sound page: strength of "Footsteps & headshots", 0..100. 100 = the full effect
+    int lastPage = 0;                  // the page that was open; check it against P_COUNT
+    std::map<std::wstring, std::wstring> recovery;   // what to put back after a crash (ramp, vibrance, resolution); empty = nothing
     std::wstring monitor;             // empty = all displays, else e.g. L"\\\\.\\DISPLAY1"
 };
 
 std::wstring ConfigDir();
 std::wstring ConfigPath();
-bool LoadConfig(AppConfig& cfg);
-bool SaveConfig(const AppConfig& cfg);
+// False: nothing could be loaded and cfg is unchanged. note: a sentence for the user if the settings were damaged or came from profiles.bak.
+bool LoadConfig(AppConfig& cfg, std::wstring* note = nullptr);
+bool SaveConfig(const AppConfig& cfg, std::wstring* error = nullptr);       // error: a sentence for the user
+bool ExportConfig(const AppConfig& cfg, const std::wstring& file, std::wstring* error = nullptr);
+bool ImportConfig(AppConfig& cfg, const std::wstring& file, std::wstring* error = nullptr);   // cfg only changes if the whole file is valid
+bool ValidHotkey(const Hotkey& k);                                          // false for keys that would get in the way of typing
 void SeedDefaults(AppConfig& cfg);
 int  FindGame(const AppConfig& cfg, const std::wstring& exeLower);           // -1 if none
 int  ProfileIndexByName(const AppConfig& cfg, const std::wstring& name);    // -1 if none
