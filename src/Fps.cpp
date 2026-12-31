@@ -24,7 +24,13 @@ namespace gp = Gdiplus;
 
 namespace {
 
-const wchar_t kSession[] = L"SerbiaWareFps", kHelperSession[] = L"SerbiaWareFpsHelper";
+// These names count for the whole PC, so each signed-in user has their own.
+std::wstring TraceName(const wchar_t* base) {
+    DWORD id = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &id);
+    return base + std::to_wstring(id);
+}
+const std::wstring kSession = TraceName(L"SerbiaWareFps"), kHelperSession = TraceName(L"SerbiaWareFpsHelper");
 const GUID kDxgi  = { 0xca11c036, 0x0102, 0x4a2d, { 0xa6, 0xad, 0xf0, 0x3c, 0xfe, 0xd5, 0xd3, 0xc9 } };
 const GUID kD3d9  = { 0x783aca0a, 0x790e, 0x4d7f, { 0x84, 0x51, 0xaa, 0x85, 0x05, 0x11, 0xc6, 0xb9 } };
 const GUID kDxgk  = { 0x802ec45a, 0x1e99, 0x4b83, { 0x99, 0x20, 0x87, 0xc9, 0x82, 0x77, 0xba, 0x9d } };
@@ -59,7 +65,7 @@ public:
     ~Tracer() { Close(); }
 
     // 0, or a Windows error (ERROR_ACCESS_DENIED: not allowed to listen)
-    ULONG Open(const wchar_t* name) {
+    ULONG Open(const std::wstring& name) {
         name_ = name;
         ULONG e = Create();
         if (e == ERROR_ALREADY_EXISTS) {                  // left over from a crash
@@ -204,7 +210,7 @@ private:
 };
 
 // Listens until one of the handles is set or shared->stop. Returns a Windows error if it can't.
-ULONG Listen(FpsShared* s, const wchar_t* name, std::initializer_list<HANDLE> until, const std::function<void()>& started) {
+ULONG Listen(FpsShared* s, const std::wstring& name, std::initializer_list<HANDLE> until, const std::function<void()>& started) {
     const std::vector<HANDLE> h(until);
     for (int tries = 0;; ++tries) {
         Tracer t(s);
@@ -265,11 +271,11 @@ int FpsAllow(const std::wstring& args) {
 }
 
 void FpsCleanUp() {
-    for (const wchar_t* name : { kSession, kHelperSession }) {
+    for (const std::wstring& name : { kSession, kHelperSession }) {
         struct { EVENT_TRACE_PROPERTIES p; wchar_t name[128]; } x{};
         x.p.Wnode.BufferSize = sizeof(x);
         x.p.LoggerNameOffset = offsetof(decltype(x), name);
-        ControlTraceW(0, name, &x.p, EVENT_TRACE_CONTROL_STOP);
+        ControlTraceW(0, name.c_str(), &x.p, EVENT_TRACE_CONTROL_STOP);
     }
 }
 

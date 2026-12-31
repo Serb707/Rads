@@ -181,10 +181,11 @@ bool DecodeCrosshair(const std::wstring& code, CrosshairSettings& c) {
 }
 
 void ApplyCrosshairLook(CrosshairSettings& to, const CrosshairSettings& look) {
-    const bool on = to.enabled, games = to.onlyInGames;
+    const bool on = to.enabled, games = to.onlyInGames, hide = to.hideOnAim;
     to = look;
     to.enabled = on;
     to.onlyInGames = games;
+    to.hideOnAim = hide;
 }
 
 const CrosshairPreset kCrosshairPresets[4] = {

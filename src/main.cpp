@@ -83,7 +83,7 @@ enum : int {
     IDM_TRAY_PROFILE0 = 1100,
 };
 enum : UINT { WM_APP_TRAY = WM_APP + 1, WM_APP_FG, WM_APP_SHOW, WM_APP_RGB, WM_APP_FANS, WM_APP_JOB, WM_APP_EDITS, WM_APP_SOUND };
-enum : UINT_PTR { TIMER_SAVE = 1, TIMER_KEEPALIVE, TIMER_POLL, TIMER_ANIM, TIMER_RES, TIMER_FPS, TIMER_AIM, TIMER_TIP, TIMER_CROSS };
+enum : UINT_PTR { TIMER_SAVE = 1, TIMER_KEEPALIVE, TIMER_POLL, TIMER_ANIM, TIMER_RES, TIMER_FPS, TIMER_AIM, TIMER_TIP, TIMER_CROSS, TIMER_BASS };
 enum : int { HK_TOGGLE = 1, HK_CROSS = 2, HK_FPS = 3, HK_PROFILE1 = 11 };
 
 // The colors of the current theme, see Themes.h
@@ -153,6 +153,9 @@ struct Globals {
     SoundOutput output;                               // Sound page: the output Windows plays on, see RefreshBass
     SoundSettings sound;                              // and how it is set
     bool bassLocked = false;                          // Equalizer APO's folder needs an administrator
+    std::optional<SoundSettings> bassLater;           // waits for the running job, because it needs an administrator too
+    bool closing = false;                             // the screen has been handed over: from here on nothing touches it or its record
+    bool eatSpace = false;                            // Alt+Space was a new hotkey, so it doesn't open the window's menu
     bool colorMore = false;                           // Color page: the fine tuning is open
     ULONGLONG bassChecked = 0, bassApplied = 0;
     DWORD fgPid = 0;
@@ -474,6 +477,7 @@ void ShowMain(bool opening = true) {
 
 // A problem shows up at the bottom of the page until saving works again.
 void SaveNow() {
+    if (g.closing) return;
     std::wstring error;
     if (SaveConfig(g.cfg, &error)) error.clear();
     else if (error.empty()) error = L"Your settings could not be saved.";
@@ -486,16 +490,16 @@ void SaveNow() {
 void NoteOriginals() {
     std::map<std::wstring, std::wstring> r;
     int i = 0;
-    if (const auto colors = g.engine.SaveOriginals(); colors.size() > 1)        // the first line only names the format
-        for (const auto& s : colors) r[L"Original" + std::to_wstring(i++)] = s;
+    for (const auto& s : g.engine.SaveOriginals()) r[L"Original" + std::to_wstring(i++)] = s;       // the first line alone means: nothing is changed
     i = 0;
     for (const auto& s : SaveOriginalModes()) r[L"Mode" + std::to_wstring(i++)] = s;
     g.cfg.recovery = std::move(r);
 }
 void KeepOriginals() {
+    if (g.closing) return;
     const auto before = g.cfg.recovery;
     NoteOriginals();
-    if (g.cfg.recovery != before) SaveNow();
+    if (g.cfg.recovery != before || !g.saveError.empty()) SaveNow();      // also tries again after a failed save
 }
 std::vector<std::wstring> KeptOriginals(const std::wstring& kind) {
     std::vector<std::wstring> v;
@@ -538,6 +542,7 @@ void UpdateStatus() {
 }
 
 void ApplyCurrent(bool force = false) {
+    if (g.closing) return;
     const int p = g.cfg.enabled ? DesiredProfile() : -1;
     const ColorSettings neutral{};
     const ColorSettings& s = p >= 0 ? g.cfg.profiles[(size_t)p].s : neutral;
@@ -617,6 +622,8 @@ int HoloState() {
     return now <= HoloRemap::Waiting && g.holo.Problem() != HoloRemap::Off ? g.holo.Problem() : now;
 }
 
+const wchar_t* const kStuckRes = L"Windows didn't go back to your own resolution yet. Rads keeps trying.";
+
 // The resolution of the game in front. Each one is tried once, so a screen that refuses it doesn't flicker every second.
 void UpdateGameResolution() {
     if (g.pending.active) return;
@@ -630,14 +637,16 @@ void UpdateGameResolution() {
     }
     if (g.gameResActive && (!has || dev != g.gameResDev)) {
         if (GetTickCount64() < g.gameResRetry) return;
-        g.gameResActive = !RestoreSavedMode(g.gameResDev);
+        // An unplugged screen can't be set back, and it comes back with its own resolution anyway.
+        g.gameResActive = !RestoreSavedMode(g.gameResDev) && TargetDevice(g.gameResDev) == g.gameResDev;
         KeepOriginals();
         if (g.gameResActive) {
             g.gameResRetry = GetTickCount64() + 10000;
-            g.resNotice = L"Windows didn't go back to your own resolution yet. Rads keeps trying.";
+            g.resNotice = kStuckRes;
             g.resNoticeBad = true;
             return;
         }
+        if (g.resNotice == kStuckRes) { g.resNotice.clear(); Redraw(); }
     }
     if (!has) { g.gameResTried.clear(); return; }
     const std::wstring key = g.fgExe + L"|" + dev + L"|" + std::to_wstring(want.w) + L"|" + std::to_wstring(want.h) + L"|" + std::to_wstring(want.hz);
@@ -744,6 +753,7 @@ void OnFanStatus() {
 
 // Re-evaluate everything that depends on power state and the focused program.
 void Sync(bool force = false) {
+    if (g.closing) return;
     ApplyCurrent(force);
     UpdateCrosshair();
     UpdateGameResolution();
@@ -925,11 +935,12 @@ void ShutdownEngine() {
     // The screen and the settings come first: when Windows shuts down, it gives a program only a few seconds.
     if (g.gameResActive) RestoreSavedMode(g.gameResDev);
     if (g.pending.active) RestoreSavedMode(g.pending.dev);
-    if (!g.cfg.enabled) g.engine.Shutdown();
-    NoteOriginals();
+    if (!g.cfg.enabled) g.engine.Restore();
+    NoteOriginals();                // before the engine forgets them
     g.cfg.leftApplied = g.cfg.enabled;
     SaveConfig(g.cfg);
-    if (g.cfg.enabled) g.engine.Detach();
+    g.closing = true;               // Windows may still send messages for a while
+    if (g.cfg.enabled) g.engine.Detach(); else g.engine.Shutdown();
     g.fps.Stop();
     g.fans.Stop();                  // fans go back to automatic
     g.rgb.Stop();                   // lights stay as they are when Power is on
@@ -3212,32 +3223,41 @@ void DrawRustGraphics(gp::Graphics& gr) {
 
 void RefreshBass() {
     const SoundSettings before = g.sound;
+    const std::wstring id = g.output.id;
+    const SoundPath path = g.output.path;
     g.output = ReadSound();
+    if (g.output.id != id || g.output.path != path) g.bassLocked = false;
     g.sound = g.output.now;                                 // what isn't in use right now keeps its last value
     if (g.sound.mode != SOUND_BASS) { g.sound.gain = std::clamp(before.gain, 3, g.output.MaxGain()); g.sound.hz = before.hz; }
     if (g.sound.mode != SOUND_STEPS) { g.sound.cut = before.cut; g.sound.strength = g.cfg.footsteps; }
     g.bassChecked = GetTickCount64();
 }
 
+std::wstring SoundProblem(int c) {
+    return c == BASS_OK ? L"" : c == BASS_NO_APO ? L"Equalizer APO was not found." : c == -1 ? L"That needs permission on this PC, because Equalizer APO's folder is locked."
+         : c == BASS_FX_DENIED ? L"Windows doesn't let Rads change the effects of this output." : c == BASS_UNSUPPORTED ? L"This output's driver doesn't have these effects."
+         : c == BASS_NO_BACKUP ? L"Your own sound settings couldn't be saved first, so nothing was changed." : c == BASS_EFFECTS_OFF ? L"Audio enhancements are off for this output."
+         : c == BASS_NO_OUTPUT ? L"There is no sound output right now." : L"Windows didn't accept that sound setting.";
+}
+
+// Equalizer APO's folder is locked: Windows asks for permission. One job at a time, so the last wish waits for a running one.
+void AskForSound(const SoundSettings& s) {
+    if (!g.job.empty()) { g.bassLater = s; return; }
+    StartJob(L"Setting the sound…", [hwnd = g.hwnd, args = BassArgs(s, g.output.id)] { return SoundProblem(RunSelfElevated(hwnd, L"--bass " + args, 30000)); });
+}
+
 // Sets the sound, which is heard at once. live: called while a slider moves.
 void ApplyBass(bool live) {
-    if (!g.output.Ready() || !g.job.empty()) return;
+    if (!live) KillTimer(g.hwnd, TIMER_BASS);
+    if (!g.output.Ready()) return;
     if (live && (g.bassLocked || GetTickCount64() - g.bassApplied < 120)) return;
     g.bassApplied = g.bassChecked = GetTickCount64();
     const int code = ApplySound(g.output, g.sound);
     g.bassLocked = code == BASS_DENIED;
     if (live) return;
-    auto say = [](int c) -> std::wstring {
-        return c == BASS_OK ? L"" : c == BASS_NO_APO ? L"Equalizer APO was not found." : c == -1 ? L"That needs permission on this PC, because Equalizer APO's folder is locked."
-             : c == BASS_FX_DENIED ? L"Windows doesn't let Rads change the effects of this output." : c == BASS_UNSUPPORTED ? L"This output's driver doesn't have these effects."
-             : c == BASS_NO_BACKUP ? L"Your own sound settings couldn't be saved first, so nothing was changed." : c == BASS_EFFECTS_OFF ? L"Audio enhancements are off for this output."
-             : c == BASS_NO_OUTPUT ? L"There is no sound output right now." : L"Windows didn't accept that sound setting.";
-    };
-    if (code == BASS_DENIED) {
-        StartJob(L"Setting the sound…", [hwnd = g.hwnd, args = BassArgs(g.sound, g.output.id), say] { return say(RunSelfElevated(hwnd, L"--bass " + args, 30000)); });
-        return;
-    }
-    g.jobResult = g.jobProblem = say(code);
+    g.bassLater.reset();
+    if (code == BASS_DENIED) { AskForSound(g.sound); return; }
+    g.jobResult = g.jobProblem = SoundProblem(code);
     if (g.dragSlider < 0 && !g.keySlide) RefreshBass();      // show what is really set now
     Redraw();
 }
@@ -3330,7 +3350,7 @@ void DrawBass(gp::Graphics& gr) {
     static const struct { int mode; const wchar_t *name, *text, *tip; } options[] = {
         { SOUND_STEPS, L"Footsteps & headshots", L"For games", L"Everything quiet gets much louder and gunfire is held back." },
         { SOUND_BASS, L"Bass boost", L"For music, hides footsteps", L"More bass makes everything else quieter, so use it for music and not to hear steps." },
-        { SOUND_OFF, L"Off", L"Normal sound", L"Your sound as it was." } };
+        { SOUND_OFF, L"Off", L"Normal sound", L"Your sound from before Rads. If you turned these effects on in Windows yourself, this turns them off." } };
     const float tw = (kX1 - kX0 - 2 * 12) / 3;
     BeginBlock(gr, gp::RectF(kX0, 100, kX1 - kX0, 84));
     for (int i = 0; i < 3; ++i)
@@ -3593,7 +3613,7 @@ RECT PowerRect() {
 
 void OpenOverlay() {
     HideTip();
-    if (g.dragSlider >= 0) { g.dragSlider = -1; ReleaseCapture(); ScheduleSave(); }
+    if (g.dragSlider >= 0) { g.dragSlider = -1; ReleaseCapture(); ScheduleSave(); if (g.page == P_BASS) ApplyBass(false); }
     g.focusBefore = g.focusId;
     g.ringBefore = g.focusRing;
     g.focusId = kNone;
@@ -4701,14 +4721,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_SYSKEYDOWN:                                      // keys with Alt, and F10
         if (g.hotkeyEdit < 0) break;
+        g.eatSpace = wp == VK_SPACE;
         if (!(lp & 0x40000000)) CaptureHotkey((unsigned)wp);
         return 0;
 
     case WM_SYSCHAR:
-        if (wp != VK_SPACE) return 0;                        // there is no menu, so Windows would only beep
+        if (wp != VK_SPACE || g.eatSpace) return 0;          // there is no menu, so Windows would only beep
         break;
 
+    case WM_SYSKEYUP:
     case WM_KEYUP:
+        g.eatSpace = false;
         if (g.keySlide) {
             g.keySlide = false;
             ScheduleSave();
@@ -4745,7 +4768,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_CAPTURECHANGED:
-        if (g.dragSlider >= 0) { g.dragSlider = -1; ScheduleSave(); Redraw(); }
+        if (g.dragSlider >= 0) { g.dragSlider = -1; ScheduleSave(); if (g.page == P_BASS) ApplyBass(false); Redraw(); }
         return 0;
 
     case WM_LBUTTONDBLCLK:
@@ -4778,7 +4801,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const int sid = g.hits[(size_t)idx].slider;
             const SliderReg& s = g.sliders[(size_t)sid];
             SetSliderValue(sid, *s.v + dir * std::max(s.step, (s.max - s.min) / 100));
-            if (g.page == P_BASS && !g.bassLocked) ApplyBass(false);
+            if (g.page == P_BASS) { if (g.bassLocked) SetTimer(hwnd, TIMER_BASS, 700, nullptr); else ApplyBass(false); }       // one question, not one per notch
         } else {
             for (const ListReg& l : g.lists) if (l.area.Contains(x, y)) {
                 const int to = std::clamp(*l.scroll - dir, 0, l.max);
@@ -4841,6 +4864,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g.jobResult = *text;
         RefreshOptimize();
         if (g.jobNext) { const auto next = std::move(g.jobNext); g.jobNext = nullptr; next(); }
+        if (g.bassLater) { const SoundSettings s = *g.bassLater; g.bassLater.reset(); AskForSound(s); }
+        else if (g.page == P_BASS && g.dragSlider < 0 && !g.keySlide) RefreshBass();
         Redraw();
         return 0;
     }
@@ -4850,9 +4875,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_APP_SOUND: {                                     // Windows plays on another output now, like a headset that was plugged in
-        const int moved = MoveSound(g.output.id, g.sound);
+        SoundSettings wanted = g.sound;
+        const int moved = MoveSound(g.output.id, g.sound, &wanted);
         RefreshBass();
-        if (moved == BASS_DENIED) ApplyBass(false);
+        if (moved == BASS_DENIED) AskForSound(wanted);
         if (g.page == P_BASS) Redraw();
         return 0;
     }
@@ -4871,6 +4897,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_TIMER:
+        if (g.closing) return 0;
         if (wp == TIMER_SAVE) { KillTimer(hwnd, TIMER_SAVE); SaveNow(); }
         else if (wp == TIMER_KEEPALIVE) {
             g.engine.Reassert();                             // also with Power off: the driver may still owe the old values
@@ -4883,7 +4910,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             OnForeground();
             PollRgb();
             if (g.page == P_OPTIMIZE && g.job.empty() && UiVisible() && GetTickCount64() - g.optChecked > 4000) { RefreshOptimize(); Redraw(); }
-            if (g.page == P_BASS && g.dragSlider < 0 && !g.keySlide && UiVisible() && GetTickCount64() - g.bassChecked > 4000) { RefreshBass(); Redraw(); }
+            if (g.page == P_BASS && g.dragSlider < 0 && !g.keySlide && !g.bassLater && UiVisible() && GetTickCount64() - g.bassChecked > 4000) { RefreshBass(); Redraw(); }
             if (const int now = g.fps.Now(); g.page == P_FPS && now != g.fpsShown) { g.fpsShown = now; Redraw(); }
             if (const int now = HoloState(); g.page == P_RUST && !g.rustTab && now != g.holoShown) { g.holoShown = now; Redraw(); }
             if (g.cfg.gfx.pending && g.dragSlider < 0 && !RustRunning()) ApplyGfx();
@@ -4893,6 +4920,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else if (wp == TIMER_AIM) UpdateHolo();
         else if (wp == TIMER_CROSS) { if (AimHeld() != g.crossAim) UpdateCrosshair(); }
         else if (wp == TIMER_TIP) ShowTip();
+        else if (wp == TIMER_BASS) { if (g.page == P_BASS) ApplyBass(false); else KillTimer(hwnd, TIMER_BASS); }
         else if (wp == TIMER_ANIM) {
             if (FramesWanted() || BreathingWanted()) RedrawMoving();
             else EnsureAnimTimer();
@@ -4910,6 +4938,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
 
     case WM_DISPLAYCHANGE:
+        if (g.closing) return 0;
         screenInfo.read = -1e9;
         g.engine.RefreshMonitors();
         ApplyCurrent(true);
@@ -4919,7 +4948,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_POWERBROADCAST:
-        if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) { g.engine.RefreshHardware(); Sync(true); g.rgb.ReapplySoon(); g.fans.Reapply(); }
+        if (!g.closing && (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND)) { g.engine.RefreshHardware(); g.gameResTried.clear(); Sync(true); g.rgb.ReapplySoon(); g.fans.Reapply(); }
         return TRUE;
 
     case WM_CLOSE:
@@ -5026,6 +5055,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
 
     if (!LoadConfig(g.cfg, &g.notice) || g.cfg.profiles.empty()) {
         SeedDefaults(g.cfg);
+        if (g.notice.empty()) g.cfg.recovery[L"Original0"] = L"1";      // the first start ever: the screen is still the user's own
         SaveNow();
     }
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);     // the sound settings need it

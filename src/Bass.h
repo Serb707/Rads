@@ -41,7 +41,7 @@ enum { BASS_OK = 0, BASS_NO_APO = 3, BASS_FAILED = 4, BASS_DENIED = 5, BASS_FX_D
 void SetSoundDir(const std::wstring& dir);                       // call first: where the user's own values are kept until Off puts them back
 int ApplySound(const SoundOutput& to, const SoundSettings& s);   // if Windows plays on another output by now, it uses that one
 // After the output changed: puts the old one back and sets the new one to `wanted`, if Rads had changed the old one.
-int MoveSound(const std::wstring& oldId, const SoundSettings& wanted);
+int MoveSound(const std::wstring& oldId, const SoundSettings& wanted, SoundSettings* used = nullptr);    // used: what the new one should have
 
 struct HWND__;
 bool WatchSoundOutput(HWND__* hwnd, unsigned message);           // posts the message when Windows plays on another output

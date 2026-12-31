@@ -691,7 +691,7 @@ int ApplySound(const SoundOutput& to, const SoundSettings& s) {
     return ApplyTo(ReadSound(), s);
 }
 
-int MoveSound(const std::wstring& oldId, const SoundSettings& wanted) {
+int MoveSound(const std::wstring& oldId, const SoundSettings& wanted, SoundSettings* used) {
     const SoundOutput now = ReadSound();
     if (now.id == oldId) return BASS_OK;
     std::vector<Saved> all;
@@ -714,6 +714,7 @@ int MoveSound(const std::wstring& oldId, const SoundSettings& wanted) {
     if (ours) g_waiting = wanted;
     if (!g_waiting) return cleared;                              // the old sound was the user's own, so there is nothing to bring along
     const SoundSettings s = *g_waiting;
+    if (used) *used = s;
     if (s.mode == SOUND_OFF) { g_waiting.reset(); return cleared; }
     const int code = ApplyTo(now, s);
     if (code == BASS_OK) g_waiting.reset();
