@@ -178,7 +178,18 @@ struct Globals {
     int powerId = -1;
     std::unordered_map<uint64_t, Anim> anims;
     double introStart = 0, pageStart = 0, revealStart = 0, rippleStart = -1e9;
-    bool introShown = false, keepTitle = false, editsPending = false;
+    bool keepTitle = false, editsPending = false;
+    std::unique_ptr<gp::Bitmap> rustLogo;   // from the installed game, see RustLogo
+    bool rustLogoTried = false;
+    // the light around the mouse, see DrawMouseLight; its place is in pixels
+    bool lightOn = false;
+    float lightLevel = 0;
+    double lightAt = 0;
+    POINT light{};
+    HDC lightDC{};
+    HBITMAP lightBmp{};
+    int lightSize = 0;
+    unsigned lightColor = 0;
     float rippleX = 0, rippleY = 0;
     int blockIndex = 0, setTab = 0;
     std::vector<Veil> veils;
@@ -390,11 +401,10 @@ void StopIntro() {
     g.introStart = 0;
     PlaySoundW(nullptr, nullptr, 0);
 }
-void ShowMain() {
-    if (!IsWindowVisible(g.hwnd)) {                          // the whole opening the first time, a short one from the tray
-        if (!g.introShown && g.cfg.animations) PlayIntro();
+void ShowMain(bool opening = true) {
+    if (!IsWindowVisible(g.hwnd)) {                          // the opening plays every time, also from the tray; a click skips it
+        if (opening && g.cfg.animations) PlayIntro();
         StartPage(false);
-        g.introShown = true;
         ShowEdits();
         Redraw();
     }
@@ -1002,7 +1012,7 @@ void TryResolution(DisplayMode m) {
     g.pending.deadline = GetTickCount64() + 15000;
     g.resNotice.clear();
     SetTimer(g.hwnd, TIMER_RES, 250, nullptr);
-    ShowMain();
+    ShowMain(false);                                         // Keep has to be reachable at once
     Redraw();
 }
 
@@ -1028,12 +1038,8 @@ float EaseOut(double t) { const float u = 1 - Clamp01(t); return 1 - u * u * u *
 float EaseInOut(double t) { const float u = Clamp01(t); return u < 0.5f ? 4 * u * u * u : 1 - std::pow(-2 * u + 2, 3.0f) / 2; }
 
 
-// Animations follow the app's own switch and Windows' "Animation effects" setting.
-void UpdateMotion() {
-    BOOL on = TRUE;
-    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &on, 0);
-    g.motion = on && g.cfg.animations;
-}
+// Animations follow the app's own switch only: many gamers turn Windows' "Animation effects" off for speed, not to lose these.
+void UpdateMotion() { g.motion = g.cfg.animations; }
 
 // What a control looked like is remembered by where it is. One that wasn't there in the last frame starts in its final state.
 uint64_t AnimKey(int kind, float x, float y, bool everywhere = false) {
@@ -1381,6 +1387,31 @@ void HoloIcon(gp::Graphics& gr, float cx, float cy, const gp::Color& c) {
     gr.FillEllipse(&b, cx - 2, cy - 2, 4.0f, 4.0f);
 }
 
+// Rust's real logo, read from the installed game's own exe, so its artwork isn't part of this app. Null without Rust.
+gp::Bitmap* RustLogo() {
+    if (g.rustLogoTried) return g.rustLogo.get();
+    g.rustLogoTried = true;
+    std::wstring exe = RustConfigPath();                     // ...\Rust\cfg\client.cfg
+    for (int i = 0; i < 2 && !exe.empty(); ++i) exe.resize(std::min(exe.size(), exe.find_last_of(L'\\')));
+    if (exe.empty()) return nullptr;
+    HICON icon = nullptr;
+    if (SHDefExtractIconW((exe + L"\\RustClient.exe").c_str(), 0, 0, &icon, nullptr, 256) != S_OK || !icon) return nullptr;
+    gp::Bitmap big(icon);
+    const int px = S(22);
+    auto fit = std::make_unique<gp::Bitmap>(px, px, PixelFormat32bppPARGB);
+    {
+        gp::Graphics to(fit.get());
+        to.SetInterpolationMode(gp::InterpolationModeHighQualityBicubic);
+        to.SetPixelOffsetMode(gp::PixelOffsetModeHalf);
+        gp::ImageAttributes edge;
+        edge.SetWrapMode(gp::WrapModeTileFlipXY);            // no pale rim
+        to.DrawImage(&big, gp::Rect(0, 0, px, px), 0, 0, (int)big.GetWidth(), (int)big.GetHeight(), gp::UnitPixel, &edge);
+    }
+    DestroyIcon(icon);
+    if (fit->GetLastStatus() == gp::Ok) g.rustLogo = std::move(fit);
+    return g.rustLogo.get();
+}
+
 void DrawSidebar(gp::Graphics& gr) {
     {   // a click on the logo plays the opening again
         const gp::RectF r(24, -12, 52, 50);
@@ -1414,6 +1445,7 @@ void DrawSidebar(gp::Graphics& gr) {
         const gp::Color c = Lerp(Lerp(pal::muted, pal::text, h), pal::text, s), ic = Lerp(c, pal::accentText, s);
         const float cx = r.X + r.Width / 2, cy = r.Y + 19 - 1.5f * h;
         if (kNav[i].icon) Text(gr, kNav[i].icon, g.fIcon.get(), ic, gp::RectF(cx - 20, cy - 14, 40, 28), 1);
+        else if (gp::Bitmap* logo = kNav[i].first == P_RUST ? RustLogo() : nullptr) gr.DrawImage(logo, cx - 11, cy - 11, 22.0f, 22.0f);
         else if (kNav[i].first == P_RUST) HoloIcon(gr, cx, cy, ic);
         else CrosshairIcon(gr, cx, cy, ic);
         Text(gr, kNav[i].name, g.fNav.get(), c, gp::RectF(r.X - 4, r.Y + 33, r.Width + 8, 16), 1);
@@ -3533,6 +3565,74 @@ void MakeBackground() {
     }
 }
 
+// A soft light that follows the mouse. It is part of the background: cards, buttons and texts are drawn on top of it.
+constexpr float kLight = 190;                                // how far it reaches
+
+RECT LightRect() { const int r = S(kLight); return { g.light.x - r, g.light.y - r, g.light.x + r, g.light.y + r }; }
+
+void MoveLight(int x, int y) {
+    if (!g.motion || IntroRunning() || (g.lightOn && g.light.x == x && g.light.y == y)) return;
+    RECT was = LightRect();
+    if (g.lightLevel > 0) InvalidateRect(g.hwnd, &was, FALSE);
+    g.light = { x, y };
+    if (!g.lightOn) { g.lightOn = true; g.lightAt = NowMs(); }
+    was = LightRect();
+    InvalidateRect(g.hwnd, &was, FALSE);
+}
+
+void LeaveLight() {                                          // the title bar and the text boxes also count as "left"
+    POINT p;
+    if (GetCursorPos(&p)) if (HWND w = WindowFromPoint(p); w == g.hwnd || IsChild(g.hwnd, w)) return;
+    if (g.lightOn) { g.lightOn = false; g.lightAt = NowMs(); Redraw(); }
+}
+
+void DrawMouseLight(const RECT& dirty) {
+    const float goal = g.lightOn && g.motion ? 1.0f : 0.0f;
+    if (g.lightLevel != goal) {                              // fades in and out
+        const float step = (float)std::clamp((g.now - g.lightAt) / 200, 0.02, 1.0);
+        g.lightLevel = goal > g.lightLevel ? std::min(goal, g.lightLevel + step) : std::max(goal, g.lightLevel - step);
+        g.lightAt = g.now;
+        if (g.lightLevel != goal) g.animating = true;
+    }
+    if (g.lightLevel <= 0) return;
+    const int size = 2 * S(kLight);
+    if (g.lightSize != size || g.lightColor != pal::accentA.GetValue()) {
+        if (g.lightDC) { DeleteDC(g.lightDC); DeleteObject(g.lightBmp); }
+        g.lightDC = CreateCompatibleDC(g.back);
+        BITMAPINFO bi{};
+        bi.bmiHeader = { sizeof(BITMAPINFOHEADER), size, -size, 1, 32, BI_RGB, 0, 0, 0, 0, 0 };
+        void* bits = nullptr;
+        g.lightBmp = CreateDIBSection(g.lightDC, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        SelectObject(g.lightDC, g.lightBmp);
+        g.lightSize = size;
+        g.lightColor = pal::accentA.GetValue();
+        unsigned seed = 7;
+        const float top = g.theme.light ? 0.22f : 0.18f;
+        if (auto* px = static_cast<uint32_t*>(bits)) for (int y = 0; y < size; ++y) for (int x = 0; x < size; ++x) {
+            const float k = 1 - Clamp01(std::hypot(x + 0.5f - size / 2.0f, y + 0.5f - size / 2.0f) * 2 / size), v = k * k * (3 - 2 * k) * top;
+            seed = seed * 1664525 + 1013904223;
+            const float noise = v > 0 ? (seed >> 16 & 1023) / 1024.0f : 0;      // against bands
+            auto c = [&](BYTE b) { return (uint32_t)(b * v + noise); };
+            const uint32_t r = c(pal::accentA.GetR()), gn = c(pal::accentA.GetG()), b = c(pal::accentA.GetB());
+            *px++ = std::max({ (uint32_t)(255 * v + noise), r, gn, b }) << 24 | r << 16 | gn << 8 | b;
+        }
+    }
+    float level = g.lightLevel;
+    if (g.page == P_COLOR && IsWindowVisible(g.name)) {      // the name's box has a plain background, so the light stays off it
+        RECT e;
+        GetWindowRect(g.name, &e);
+        MapWindowPoints(nullptr, g.hwnd, (POINT*)&e, 2);
+        const float dx = (float)std::max({ e.left - g.light.x, 0L, g.light.x - e.right }), dy = (float)std::max({ e.top - g.light.y, 0L, g.light.y - e.bottom });
+        level *= Clamp01(std::hypot(dx, dy) / S(kLight));
+    }
+    const RECT r = LightRect();
+    const int was = SaveDC(g.back);
+    IntersectClipRect(g.back, dirty.left, dirty.top, dirty.right, dirty.bottom);
+    const BLENDFUNCTION f{ AC_SRC_OVER, 0, (BYTE)std::lround(255 * level), AC_SRC_ALPHA };
+    GdiAlphaBlend(g.back, r.left, r.top, size, size, g.lightDC, 0, 0, size, size, f);
+    RestoreDC(g.back, was);
+}
+
 RECT PowerRect() { return { S(kPowerX - 184), S(83 + kTop), S(kPowerX + 184), S(423 + kTop) }; }      // between the texts above and below
 
 void Paint(HDC hdc, const RECT& dirty) {
@@ -3559,6 +3659,7 @@ void Paint(HDC hdc, const RECT& dirty) {
     if (!g.powerOnly) ++g.frame;
     g.now = NowMs();
     g.animating = false;
+    if (!intro) DrawMouseLight(dirty);
     auto setUp = [&](gp::Graphics& gr) {
         gr.SetSmoothingMode(gp::SmoothingModeAntiAlias);
         gr.SetTextRenderingHint(gp::TextRenderingHintClearTypeGridFit);
@@ -3830,13 +3931,28 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             TrackMouseEvent(&tme);
             g.trackingMouse = true;
         }
+        MoveLight(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         if (g.dragSlider >= 0) SetSliderFromX(g.dragSlider, x, y);
         else UpdateHover(x, y);
         return 0;
     }
 
+    case WM_NCMOUSEMOVE: {                                   // our title bar
+        TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE | TME_NONCLIENT, hwnd, 0 };
+        TrackMouseEvent(&tme);
+        POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ScreenToClient(hwnd, &p);
+        MoveLight(p.x, p.y);
+        break;
+    }
+
+    case WM_NCMOUSELEAVE:
+        LeaveLight();
+        break;
+
     case WM_MOUSELEAVE:
         g.trackingMouse = false;
+        LeaveLight();
         if (g.dragSlider < 0 && g.hotId >= 0) { g.hotId = -1; Redraw(); }
         return 0;
 
@@ -4018,6 +4134,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CLOSE:
         if (IntroRunning()) StopIntro();
         ShowWindow(hwnd, SW_HIDE);
+        g.lightOn = false;
+        g.lightLevel = 0;
         EnsureAnimTimer();
         if (!g.trayHintShown) {
             g.trayHintShown = true;
@@ -4178,7 +4296,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     g.fTitle.reset(); g.fBrand.reset(); g.fSmall.reset(); g.fBody.reset(); g.fLabel.reset(); g.fValue.reset();
     g.fSection.reset(); g.fItem.reset(); g.fSeg.reset(); g.fBig.reset(); g.fPower.reset();
     g.fIcon.reset(); g.fIconSm.reset(); g.fIconBig.reset(); g.fCard.reset(); g.fNav.reset(); g.fHuge.reset();
-    g.base.reset();
+    g.base.reset(); g.rustLogo.reset();
     gp::GdiplusShutdown(g.gdipToken);
     DeleteObject(g.nameFont);
     DeleteObject(g.fieldFont);
