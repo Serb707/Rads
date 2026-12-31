@@ -2,6 +2,7 @@
 #define INITGUID
 #include "Fps.h"
 #include "Elevate.h"
+#include "Overlay.h"
 #include <evntcons.h>
 #include <evntrace.h>
 #include <lm.h>
@@ -23,9 +24,33 @@ namespace gp = Gdiplus;
 
 namespace {
 
+const wchar_t kSession[] = L"SerbiaWareFps", kHelperSession[] = L"SerbiaWareFpsHelper";
 const GUID kDxgi  = { 0xca11c036, 0x0102, 0x4a2d, { 0xa6, 0xad, 0xf0, 0x3c, 0xfe, 0xd5, 0xd3, 0xc9 } };
 const GUID kD3d9  = { 0x783aca0a, 0x790e, 0x4d7f, { 0x84, 0x51, 0xaa, 0x85, 0x05, 0x11, 0xc6, 0xb9 } };
 const GUID kDxgk  = { 0x802ec45a, 0x1e99, 0x4b83, { 0x99, 0x20, 0x87, 0xc9, 0x82, 0x77, 0xba, 0x9d } };
+
+// Frames per second over the last second before `now`. While no frame arrives the second moves on after 0.25 s (sooner would
+// flicker at low frame rates), so the number falls during a hitch instead of freezing. Never below 1 for a program that draws.
+float FpsAt(const std::deque<LONGLONG>& t, LONGLONG now, double freq) {
+    if (t.size() < 2) return 0;
+    const LONGLONG end = std::max(t.back(), now - (LONGLONG)(freq * 0.25)), from = std::max(t.front(), end - (LONGLONG)freq);
+    const size_t i = (size_t)(std::upper_bound(t.begin(), t.end(), from) - t.begin());
+    double frames = (double)(t.size() - i);
+    if (i < t.size()) frames -= (double)(from - t[i - 1]) / (double)(t[i] - t[i - 1]);      // the first one began before that second
+    return (float)(std::max(1.0, frames) * freq / (double)std::max<LONGLONG>(1, end - from));
+}
+
+// The slowest 1% of the frames, as frames per second. 0: too few frames to say.
+float LowOf(const std::deque<LONGLONG>& t, double freq) {
+    if (t.size() < 101) return 0;
+    std::vector<LONGLONG> gaps;
+    for (size_t i = 1; i < t.size(); ++i) gaps.push_back(t[i] - t[i - 1]);
+    const size_t k = std::max<size_t>(1, gaps.size() / 100);
+    std::partial_sort(gaps.begin(), gaps.begin() + (ptrdiff_t)k, gaps.end(), std::greater<>());
+    double sum = 0;
+    for (size_t i = 0; i < k; ++i) sum += (double)gaps[i];
+    return (float)(k * freq / sum);
+}
 
 // One listening session. Runs until Close(); Process() returns then.
 class Tracer {
@@ -55,7 +80,7 @@ public:
         if (trace_ == INVALID_PROCESSTRACE_HANDLE) { e = GetLastError(); Close(); return e ? e : ERROR_GEN_FAILURE; }
         return 0;
     }
-    void Process() { ProcessTrace(&trace_, 1, nullptr, nullptr); }
+    void Process() { ProcessTrace(&trace_, 1, nullptr, nullptr); ended_ = true; }
     void Close() {
         if (session_) Control(session_, EVENT_TRACE_CONTROL_STOP);
         session_ = 0;
@@ -63,42 +88,45 @@ public:
         trace_ = INVALID_PROCESSTRACE_HANDLE;
     }
 
-    // Works out the numbers from the frames seen so far.
-    void Publish() {
-        Control(session_, EVENT_TRACE_CONTROL_FLUSH);
+    // Works out the numbers from the frames seen so far. False: another program stopped the session.
+    bool Publish() {
+        if (ended_ || Control(session_, EVENT_TRACE_CONTROL_FLUSH) == ERROR_WMI_INSTANCE_NOT_FOUND) {
+            session_ = 0;                                // it isn't ours to stop any more
+            return false;
+        }
         std::lock_guard<std::mutex> lock(mu_);
         LARGE_INTEGER now;
         QueryPerformanceCounter(&now);
         // What the program itself reports is best; the kernel's view is only for programs that report nothing.
-        const std::deque<LONGLONG>* best = nullptr;
-        for (int kind = 0; kind < 3 && !best; ++kind) {
-            size_t most = 0;
-            for (auto& [key, times] : frames_) {
-                if (key.first != kind || times.size() < 3 || (double)(now.QuadPart - times.back()) > 1.5 * freq_) continue;
-                const size_t recent = (size_t)(times.end() - std::lower_bound(times.begin(), times.end(), times.back() - (LONGLONG)freq_));
-                if (recent > most) { most = recent; best = &times; }        // the busiest window of the program
+        const std::pair<const Chain, std::deque<LONGLONG>>* best = nullptr;
+        for (int kind = 0; kind < 3 && !best && seen_ == shared_->target; ++kind) {
+            std::pair<size_t, LONGLONG> most{};
+            for (auto& f : frames_) {
+                const auto& t = f.second;
+                if (f.first.first != kind || t.size() < 3 || (double)(now.QuadPart - t.back()) > 1.5 * freq_) continue;
+                const std::pair<size_t, LONGLONG> recent{ t.end() - std::lower_bound(t.begin(), t.end(), now.QuadPart - (LONGLONG)(1.25 * freq_)), t.back() };
+                if (recent > most) { most = recent; best = &f; }            // the busiest window of the program
             }
         }
-        float fps = 0, low = 0;
-        if (best) {
-            const auto from = std::lower_bound(best->begin(), best->end(), best->back() - (LONGLONG)(freq_ * 1.0));
-            const size_t n = (size_t)(best->end() - from);
-            if (n >= 2) fps = (float)((double)(n - 1) * freq_ / (double)std::max<LONGLONG>(1, best->back() - *from));
-            std::vector<LONGLONG> gaps;
-            for (size_t i = 1; i < best->size(); ++i) gaps.push_back((*best)[i] - (*best)[i - 1]);
-            if (gaps.size() >= 100) {
-                const size_t k = std::max<size_t>(1, gaps.size() / 100);
-                std::partial_sort(gaps.begin(), gaps.begin() + (ptrdiff_t)k, gaps.end(), std::greater<>());
-                double sum = 0;
-                for (size_t i = 0; i < k; ++i) sum += (double)gaps[i];
-                low = (float)(k * freq_ / sum);
-            }
-        }
-        shared_->fps = fps;
-        shared_->low = low;
+        if (best) Record(best->first, best->second);
+        shared_->fps = best ? FpsAt(best->second, now.QuadPart, freq_) : 0;
+        shared_->low = best ? LowOf(best->second, freq_) : 0;
+        return true;
     }
 
 private:
+    using Chain = std::pair<int, ULONGLONG>;             // who reported it, and which window of the program
+
+    // Adds the frame times since the last call to the ring.
+    void Record(const Chain& chain, const std::deque<LONGLONG>& t) {
+        if (chain != drawn_ || seen_ != drawnPid_) { drawn_ = chain; drawnPid_ = seen_; count_ = 0; shared_->count = 0; upTo_ = 0; }
+        for (size_t i = std::max<size_t>(1, (size_t)(std::upper_bound(t.begin(), t.end(), upTo_) - t.begin())); i < t.size(); ++i) {
+            shared_->ms[count_ % FpsShared::kTimes] = (float)((double)(t[i] - t[i - 1]) * 1000 / freq_);
+            InterlockedExchange(&shared_->count, (LONG)(++count_ & 0x7FFFFFFF));
+        }
+        upTo_ = t.back();
+    }
+
     struct Props { EVENT_TRACE_PROPERTIES p; wchar_t name[128]; };
     static void Fill(Props& x) {
         x = {};
@@ -117,7 +145,7 @@ private:
         x.p.FlushTimer = 1;                              // seconds; Publish asks for more
         return StartTraceW(&session_, name_.c_str(), &x.p);
     }
-    void Control(TRACEHANDLE h, ULONG code) { Props x; Fill(x); ControlTraceW(h, name_.c_str(), &x.p, code); }
+    ULONG Control(TRACEHANDLE h, ULONG code) { Props x; Fill(x); return ControlTraceW(h, name_.c_str(), &x.p, code); }
 
     ULONG Listen(const GUID& provider, ULONGLONG keyword, std::initializer_list<USHORT> ids) {
         BYTE buf[64]{};                                   // only these events, so the log stays tiny
@@ -167,24 +195,34 @@ private:
     TRACEHANDLE session_ = 0, trace_ = INVALID_PROCESSTRACE_HANDLE;
     std::mutex mu_;
     DWORD seen_ = 0;
-    std::map<std::pair<int, ULONGLONG>, std::deque<LONGLONG>> frames_;
+    std::map<Chain, std::deque<LONGLONG>> frames_;
+    std::atomic<bool> ended_{ false };
+    Chain drawn_{ -1, 0 };                               // what the ring holds
+    DWORD drawnPid_ = 0;
+    ULONG count_ = 0;
+    LONGLONG upTo_ = 0;
 };
 
 // Listens until one of the handles is set or shared->stop. Returns a Windows error if it can't.
 ULONG Listen(FpsShared* s, const wchar_t* name, std::initializer_list<HANDLE> until, const std::function<void()>& started) {
-    Tracer t(s);
-    if (const ULONG e = t.Open(name)) return e;
-    started();
-    std::thread pump([&t] { t.Process(); });
     const std::vector<HANDLE> h(until);
-    while (!s->stop && WaitForMultipleObjects((DWORD)h.size(), h.data(), FALSE, 200) == WAIT_TIMEOUT) t.Publish();
-    t.Close();
-    pump.join();
-    s->fps = s->low = 0;
-    return 0;
+    for (int tries = 0;; ++tries) {
+        Tracer t(s);
+        if (const ULONG e = t.Open(name)) return tries ? ERROR_WMI_INSTANCE_NOT_FOUND : e;
+        started();
+        std::thread pump([&t] { t.Process(); });
+        bool alive = true;
+        while (alive && !s->stop && WaitForMultipleObjects((DWORD)h.size(), h.data(), FALSE, 200) == WAIT_TIMEOUT) alive = t.Publish();
+        t.Close();
+        pump.join();
+        s->fps = s->low = 0;
+        if (alive) return 0;
+        if (tries) return ERROR_WMI_INSTANCE_NOT_FOUND;  // stopped twice: somebody means it
+    }
 }
 
-std::wstring MapName(DWORD pid) { return L"Local\\SerbiaWareFps-" + std::to_wstring(pid); }
+// Each start has its own number, so a helper that is still closing never touches the next one's memory.
+std::wstring MapName(DWORD pid, DWORD serial) { return L"Local\\SerbiaWareFps-" + std::to_wstring(pid) + L"-" + std::to_wstring(serial); }
 
 // So that no administrator prompt is needed after the next sign-in.
 bool LetUserListen(HANDLE process) {
@@ -206,13 +244,14 @@ bool LetUserListen(HANDLE process) {
 } // namespace
 
 int FpsHelper(const std::wstring& args) {
-    const DWORD pid = wcstoul(args.c_str(), nullptr, 10);
+    wchar_t* rest = nullptr;
+    const DWORD pid = wcstoul(args.c_str(), &rest, 10), serial = wcstoul(rest, nullptr, 10);
     HANDLE app = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!app) return 1;
-    HANDLE map = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, MapName(pid).c_str());
+    HANDLE map = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, MapName(pid, serial).c_str());
     auto* s = map ? static_cast<FpsShared*>(MapViewOfFile(map, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(FpsShared))) : nullptr;
     if (!s) return 2;
-    const ULONG e = Listen(s, L"SerbiaWareFpsHelper", { app }, [s] { s->ready = 1; });
+    const ULONG e = Listen(s, kHelperSession, { app }, [s] { s->ready = 1; });
     if (e) s->ready = 2;
     return e ? 3 : 0;
 }
@@ -225,57 +264,98 @@ int FpsAllow(const std::wstring& args) {
     return ok ? 0 : 2;
 }
 
-void FpsMeter::Start(HWND owner, bool ask) {
-    if (thread_.joinable()) {
-        if (state_ == Starting || state_ == Running) return;
-        Stop();
+void FpsCleanUp() {
+    for (const wchar_t* name : { kSession, kHelperSession }) {
+        struct { EVENT_TRACE_PROPERTIES p; wchar_t name[128]; } x{};
+        x.p.Wnode.BufferSize = sizeof(x);
+        x.p.LoggerNameOffset = offsetof(decltype(x), name);
+        ControlTraceW(0, name, &x.p, EVENT_TRACE_CONTROL_STOP);
     }
-    stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+}
+
+struct FpsMeter::Session {
+    HANDLE stop = nullptr, map = nullptr;
+    FpsShared* shared = nullptr;
+    DWORD serial = 0;
+    std::atomic<int> state{ Starting };
+    std::atomic<bool> elevated{ false };
+    ~Session() {
+        if (shared) UnmapViewOfFile(shared);
+        if (map) CloseHandle(map);
+        if (stop) CloseHandle(stop);
+    }
+    void Run(HWND owner, bool ask);
+};
+
+FpsMeter::State FpsMeter::Now() const { return now_ ? (State)now_->state.load() : Off; }
+bool FpsMeter::Elevated() const { return now_ && now_->elevated; }
+void FpsMeter::Watch(DWORD pid) { if (now_ && now_->shared) now_->shared->target = pid; }
+float FpsMeter::Fps() const { return now_ && now_->shared ? now_->shared->fps : 0; }
+float FpsMeter::Low() const { return now_ && now_->shared ? now_->shared->low : 0; }
+
+std::vector<float> FpsMeter::Times(int most) const {
+    std::vector<float> v;
+    if (!now_ || !now_->shared) return v;
+    const FpsShared& s = *now_->shared;
+    const LONG end = s.count, n = std::min<LONG>(end, std::clamp(most, 0, FpsShared::kTimes));
+    for (LONG i = end - n; i < end; ++i) v.push_back((float)s.ms[i % FpsShared::kTimes]);
+    return v;
+}
+
+void FpsMeter::Start(HWND owner, bool ask) {
+    if (Now() == Starting || Now() == Running) return;
+    StopAsync();
+    static DWORD serial = 0;
+    now_ = std::make_shared<Session>();
+    Session& s = *now_;
+    s.serial = ++serial;
+    s.stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     PSECURITY_DESCRIPTOR sd = nullptr;                   // this user and administrators
     ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;OW)(A;;GA;;;BA)", SDDL_REVISION_1, &sd, nullptr);
     SECURITY_ATTRIBUTES sa{ sizeof(sa), sd, FALSE };
-    map_ = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(FpsShared), MapName(GetCurrentProcessId()).c_str());
+    s.map = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(FpsShared), MapName(GetCurrentProcessId(), s.serial).c_str());
     if (sd) LocalFree(sd);
-    shared_ = map_ ? static_cast<FpsShared*>(MapViewOfFile(map_, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(FpsShared))) : nullptr;
-    if (!stop_ || !shared_) { state_ = Failed; return; }
-    elevated_ = false;
-    state_ = Starting;
-    thread_ = std::thread([this, owner, ask] { Run(owner, ask); });
+    s.shared = s.map ? static_cast<FpsShared*>(MapViewOfFile(s.map, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(FpsShared))) : nullptr;
+    if (!s.stop || !s.shared) { s.state = Failed; return; }
+    // The one before may still be closing. They take turns, because Windows allows each session name only once.
+    thread_ = std::thread([run = now_, owner, ask, before = std::move(thread_)]() mutable {
+        if (before.joinable()) before.join();
+        if (WaitForSingleObject(run->stop, 0) == WAIT_TIMEOUT) run->Run(owner, ask);
+    });
 }
 
-void FpsMeter::Run(HWND owner, bool ask) {
-    const ULONG e = Listen(shared_, L"SerbiaWareFps", { stop_ }, [this] { state_ = Running; });
+void FpsMeter::Session::Run(HWND owner, bool ask) {
+    const ULONG e = Listen(shared, kSession, { stop }, [this] { state = Running; });
     if (!e) return;
-    if (e != ERROR_ACCESS_DENIED) { state_ = Failed; return; }
-    if (!ask) { state_ = Denied; return; }
-    elevated_ = true;
+    if (e != ERROR_ACCESS_DENIED) { state = Failed; return; }
+    if (!ask) { state = Denied; return; }
+    elevated = true;
     wchar_t self[MAX_PATH * 2];
     GetModuleFileNameW(nullptr, self, (DWORD)std::size(self));
     DWORD error = 0;
-    HANDLE helper = RunElevated(owner, self, L"--fps " + std::to_wstring(GetCurrentProcessId()), error, stop_);
-    if (!helper) { state_ = error == ERROR_CANCELLED ? Denied : Failed; return; }
-    HANDLE waits[] = { stop_, helper };
-    while (WaitForMultipleObjects(2, waits, FALSE, 100) == WAIT_TIMEOUT) if (shared_->ready == 1) state_ = Running;
-    if (WaitForSingleObject(stop_, 0) == WAIT_OBJECT_0) { shared_->stop = 1; WaitForSingleObject(helper, 3000); }
-    else state_ = Failed;                                // it ended by itself
-    shared_->fps = shared_->low = 0;
+    HANDLE helper = RunElevated(owner, self, L"--fps " + std::to_wstring(GetCurrentProcessId()) + L" " + std::to_wstring(serial), error, stop);
+    if (!helper) { state = error == ERROR_CANCELLED ? Denied : Failed; return; }
+    HANDLE waits[] = { stop, helper };
+    while (WaitForMultipleObjects(2, waits, FALSE, 100) == WAIT_TIMEOUT) if (shared->ready == 1) state = Running;
+    if (WaitForSingleObject(stop, 0) == WAIT_OBJECT_0) { shared->stop = 1; WaitForSingleObject(helper, 3000); }
+    else state = Failed;                                 // it ended by itself
+    shared->fps = shared->low = 0;
     CloseHandle(helper);
 }
 
+void FpsMeter::StopAsync() {
+    if (now_ && now_->stop) SetEvent(now_->stop);
+    now_.reset();                                        // its thread keeps it until it's done
+}
+
 void FpsMeter::Stop() {
-    if (stop_) SetEvent(stop_);
+    StopAsync();
     if (thread_.joinable()) thread_.join();
-    if (shared_) UnmapViewOfFile(shared_);
-    if (map_) CloseHandle(map_);
-    if (stop_) CloseHandle(stop_);
-    shared_ = nullptr;
-    map_ = stop_ = nullptr;
-    state_ = Off;
 }
 
 // ---------------------------------------------------------------- overlay ----
 
-SIZE DrawFps(gp::Graphics& gr, float x, float y, const FpsSettings& s, int fps, int low) {
+SIZE DrawFps(gp::Graphics& gr, float x, float y, const FpsSettings& s, int fps, int low, const std::vector<float>* times) {
     const float px = (float)s.size, pad = s.panel ? std::round(px * 0.38f) : 2.0f;
     gp::FontFamily semi(L"Segoe UI Semibold"), plain(L"Segoe UI");
     const gp::FontFamily& f = semi.IsAvailable() ? semi : plain;
@@ -286,7 +366,12 @@ SIZE DrawFps(gp::Graphics& gr, float x, float y, const FpsSettings& s, int fps, 
     // Room for three digits, so the box doesn't jump between 99 and 100.
     const float digits = std::max(width(L"000", big), width(number, big)), unit = width(L"FPS", small_), gap = px * 0.25f;
     const bool showLow = s.low;
-    const float line2 = showLow ? px * 0.82f : 0, w = pad * 2 + digits + gap + unit, h = pad * 1.4f + px * 1.12f + line2;
+    const std::wstring lowLine = low > 0 ? L"1% low " + lowText : L"1% low –";
+    const float inner = std::ceil(std::max(digits + gap + unit, showLow ? std::max(width(L"1% low 000", small_), width(lowLine, small_)) : 0.0f));
+    const float line2 = showLow ? px * 0.82f : 0, line3 = times ? std::round(px * 0.75f) : 0;
+    const float w = pad * 2 + inner, h = pad * 1.4f + px * 1.12f + line2 + line3 + (s.panel ? 0 : 1), left = x + w - pad - digits - gap - unit;
+    const gp::PixelOffsetMode oldOffset = gr.GetPixelOffsetMode();
+    gr.SetPixelOffsetMode(gp::PixelOffsetModeHalf);      // or the box is half a pixel too far out
     gr.SetSmoothingMode(gp::SmoothingModeAntiAlias);
     gr.SetTextRenderingHint(gp::TextRenderingHintAntiAliasGridFit);
     if (s.panel) {
@@ -304,16 +389,35 @@ SIZE DrawFps(gp::Graphics& gr, float x, float y, const FpsSettings& s, int fps, 
         gr.DrawString(t.c_str(), -1, &font, gp::PointF(tx, ty), &fmt, &b);
     };
     const float top = y + pad * 0.45f;
-    text(number, big, x + pad + digits - width(number, big), top, c);
-    text(L"FPS", small_, x + pad + digits + gap, top + px * 0.50f, gp::Color(255, 225, 228, 234));
-    if (showLow) {
-        const std::wstring t = low > 0 ? L"1% low " + lowText : L"1% low –";
-        text(t, small_, x + w - pad - width(t, small_), top + px * 1.25f, gp::Color(255, 190, 194, 203));
+    text(number, big, left + digits - width(number, big), top, c);
+    text(L"FPS", small_, left + digits + gap, top + px * 0.50f, gp::Color(255, 225, 228, 234));
+    if (showLow) text(lowLine, small_, x + w - pad - width(lowLine, small_), top + px * 1.25f, gp::Color(255, 190, 194, 203));
+    if (times && times->size() > 1) {
+        // Each pixel shows its slowest frame, so no spike is lost. Steady frames lie low, twice as slow is halfway up.
+        const size_t n = times->size(), columns = std::min(n, (size_t)inner);
+        float sum = 0;
+        for (float ms : *times) sum += ms;
+        const float full = std::max(0.1f, sum / (float)n * 4), high = line3 - 4, floor_ = y + h - pad * 0.6f - 1;
+        std::vector<gp::PointF> line;
+        for (size_t i = 0; i < columns; ++i) {
+            const float slowest = *std::max_element(times->begin() + (ptrdiff_t)(i * n / columns), times->begin() + (ptrdiff_t)((i + 1) * n / columns));
+            line.push_back({ x + pad + inner * (float)i / (float)(columns - 1), floor_ - high * std::min(1.0f, slowest / full) });
+        }
+        if (!s.panel) {
+            gp::Pen edge(gp::Color(170, 0, 0, 0), 3.0f);
+            edge.SetLineJoin(gp::LineJoinRound);         // the default draws long points on spikes
+            gr.DrawLines(&edge, line.data(), (INT)line.size());
+        }
+        gp::Pen pen(c, 1.0f);
+        pen.SetLineJoin(gp::LineJoinRound);
+        gr.DrawLines(&pen, line.data(), (INT)line.size());
     }
+    gr.SetPixelOffsetMode(oldOffset);
     return { (LONG)std::ceil(w), (LONG)std::ceil(h) };
 }
 
-void FpsOverlay::Show(const FpsSettings& s, const RECT& area, int fps, int low) {
+void FpsOverlay::Show(const FpsSettings& s, const RECT& area, int fps, int low, const std::vector<float>* times) {
+    const PhysicalPixels px;
     if (!hwnd_) {
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
@@ -324,8 +428,8 @@ void FpsOverlay::Show(const FpsSettings& s, const RECT& area, int fps, int low) 
         hwnd_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"", WS_POPUP, 0, 0, 8, 8, nullptr, nullptr, wc.hInstance, nullptr);
         if (!hwnd_) return;
     }
-    if (!shown_ || !(s == last_) || !EqualRect(&area, &area_) || fps != fps_ || low != low_) {
-        const int W = s.size * 6 + 40, H = s.size * 3 + 20;
+    if (!shown_ || !(s == last_) || !EqualRect(&area, &area_) || fps != fps_ || low != low_ || graph_ || times) {
+        const int W = s.size * 7 + 40, H = s.size * 4 + 20;
         BITMAPINFO bi{};
         bi.bmiHeader = { sizeof(bi.bmiHeader), W, -H, 1, 32, BI_RGB, 0, 0, 0, 0, 0 };
         void* bits = nullptr;
@@ -338,20 +442,21 @@ void FpsOverlay::Show(const FpsSettings& s, const RECT& area, int fps, int low) 
                 gp::Bitmap bmp(W, H, W * 4, PixelFormat32bppPARGB, (BYTE*)bits);
                 gp::Graphics gr(&bmp);
                 gr.Clear(gp::Color(0, 0, 0, 0));
-                used = DrawFps(gr, 0, 0, s, fps, low);
+                used = DrawFps(gr, 0, 0, s, fps, low, times);
             }
             used.cx = std::min<LONG>(used.cx, W); used.cy = std::min<LONG>(used.cy, H);
             const int m = 12;
-            POINT src{ 0, 0 }, pos{ s.corner % 2 ? area.right - used.cx - m : area.left + m, s.corner / 2 ? area.bottom - used.cy - m : area.top + m };
+            POINT src{ 0, 0 };
+            pos_ = { s.corner % 2 ? area.right - used.cx - m : area.left + m, s.corner / 2 ? area.bottom - used.cy - m : area.top + m };
             BLENDFUNCTION blend{ AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
-            UpdateLayeredWindow(hwnd_, screen, &pos, &used, mem, &src, 0, &blend, ULW_ALPHA);
+            UpdateLayeredWindow(hwnd_, screen, &pos_, &used, mem, &src, 0, &blend, ULW_ALPHA);
             SelectObject(mem, old);
             DeleteObject(dib);
         }
         DeleteDC(mem);
         ReleaseDC(nullptr, screen);
-        last_ = s; area_ = area; fps_ = fps; low_ = low;
+        last_ = s; area_ = area; fps_ = fps; low_ = low; graph_ = times != nullptr;
     }
-    SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+    SetWindowPos(hwnd_, HWND_TOPMOST, pos_.x, pos_.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
     shown_ = true;
 }
