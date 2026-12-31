@@ -1,0 +1,12 @@
+# made by build.bat and package.bat
+/build/
+/dist/
+/Rads.exe
+/src/engine.cab
+/src/fans.cab
+# local only
+/backups/
+/.freebuff/
+*.obj
+*.pdb
+*.ini

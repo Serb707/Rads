@@ -1,0 +1,52 @@
+Rads 1.0
+========
+
+Makes games more vibrant (brightness, contrast, gamma, shadows, digital vibrance, saturation...),
+plus color profiles, a crosshair overlay, per-game configs and stretched resolutions.
+
+HOW TO START
+1. Put "Rads.exe" anywhere you like (Desktop is fine). No install needed.
+2. Double-click it. Windows may show "Windows protected your PC" because the app isn't signed:
+   click "More info" -> "Run anyway".
+3. On the Home page press the big POWER circle. It stays on (even with the window closed)
+   until you press it again.
+
+HOTKEYS (work in-game)
+  Ctrl+Alt+V        power on / off
+  Ctrl+Alt+X        crosshair on / off
+  Ctrl+Alt+F        FPS counter on / off (Windows asks for permission)
+  Ctrl+Alt+1 ... 9  switch color profile
+
+GOOD TO KNOW
+* This app injects nothing into games. It uses normal Windows display settings and a separate
+  click-through window for the crosshair (shows in windowed/borderless, not exclusive fullscreen).
+* Closing the window keeps it in the tray (bottom-right). Use Settings > Exit to quit.
+* Strong brightness/contrast rejected? Settings > Unlock full gamma range (needs admin + restart).
+* Stretched resolutions: only resolutions your graphics driver lists. Add others (e.g. 1440x1080)
+  in AMD Software or NVIDIA Control Panel first.
+* Hardware, Lights: everything is built in, nothing else to install. Close other RGB software
+  first. Not every device is supported; the tab lists what was found.
+  Fans dark? Set the number of LEDs next to their header in that tab. The Help button has more.
+* Hardware, Fans: set fan speeds. The first time it installs a small driver (PawnIO), and
+  Windows asks for permission each time you turn it on. Fans go back to automatic when the app
+  closes. Some anti-cheats object to drivers like this: if a game complains, turn fan control off
+  and uninstall PawnIO in Windows Settings > Apps.
+* Rust tab: Change the holo gives the holosight's reticle another color. First pick the color it
+  has in Rust (Options > Accessibility > Holo Sight Colour), then what it should turn into. "Only
+  the holo" paints over just the reticle, on top of the game. Thickness makes its lines thinner or thicker.
+  With that switch off, the color changes on the whole screen instead. Nothing is injected into
+  the game. Needs borderless Rust, and HDR off for "Only the holo". Rust's makers haven't
+  approved it: using it online is your own call.
+* Sound: Footsteps & headshots makes quiet sounds much louder and holds gunfire back. Start with your
+  volume low, and turn it off for music and calls. Bass boost is for music: it hides footsteps. On
+  Windows 11 there is nothing to install. Both stay on when this app is closed; choose Off to stop.
+* Optimize tab: Windows tweaks that can each be switched off again, and a guide to Windhawk, a separate
+  free program with mods for the taskbar, Start menu and more.
+* Settings, Look: three themes, and switches for the animations and the startup sound (a Geiger
+  crackle). Click the logo to play the opening again; click anywhere to skip it.
+* Your settings are saved in %APPDATA%\SerbiaWare\profiles.ini (the app's old name)
+
+The lighting engine is OpenRGB 1.1 (free software, GPL). Fan control uses LibreHardwareMonitor (MPL)
+and PawnIO (GPL). The tweaks are inspired by Chris Titus Tech's WinUtil (MIT). See the Licenses folder for them and others.
+
+Requires Windows 10 or 11 (64-bit).

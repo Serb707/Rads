@@ -1,0 +1,12 @@
+Rads includes these programs, unmodified, to control fan speeds. They run in a
+separate helper process and keep their own licenses.
+
+LibreHardwareMonitorLib 0.9.6, MPL-2.0, see LICENSE-LibreHardwareMonitor-MPL2.txt
+  Source:  https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/tree/v0.9.6
+RAMSPDToolkit, DiskInfoToolkit, BlackSharp.Core, MPL-2.0 (part of the LibreHardwareMonitor release)
+  Source:  https://github.com/Blacktempel
+HidSharp, Apache-2.0, see LICENSE-HidSharp-Apache2.txt
+PawnIO 2.2.0 driver and its setup program, GPL-2.0, see LICENSE-PawnIO-GPL2.txt
+  Source:  https://github.com/namazso/PawnIO   https://github.com/namazso/PawnIO.Setup
+System.Memory, System.Buffers, System.Numerics.Vectors, System.Runtime.CompilerServices.Unsafe
+  Microsoft .NET libraries, MIT license     https://github.com/dotnet/runtime

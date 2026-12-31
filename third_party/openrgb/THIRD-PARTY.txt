@@ -1,0 +1,13 @@
+Rads includes these programs, unmodified, to control RGB lights. They run as a
+separate process and keep their own licenses.
+
+OpenRGB 1.1 (commit 8e16de27), GPL-2.0-or-later, see LICENSE-OpenRGB-GPL2.txt
+  Source:  https://codeberg.org/OpenRGB/OpenRGB/src/tag/release_1.1
+  Binary:  https://codeberg.org/OpenRGB/OpenRGB/releases/tag/release_1.1
+           (OpenRGB_1.1_Windows_64_8e16de2.zip; files its server does not need were left out)
+Qt 6 (Core, Gui, Widgets), LGPL-3.0, see LICENSE-Qt-LGPL3.txt and LICENSE-GPL3.txt
+  Source:  https://download.qt.io/official_releases/qt/
+libusb, LGPL-2.1-or-later       https://github.com/libusb/libusb
+hidapi (hotplug version)        https://github.com/libusb/hidapi
+PawnIO library and modules      https://pawnio.eu
+Microsoft Visual C++ runtime    redistributable files from Visual Studio

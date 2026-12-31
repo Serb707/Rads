@@ -1,0 +1,2 @@
+The Optimize tab was inspired by WinUtil by Chris Titus Tech, MIT, see LICENSE-WinUtil-MIT.txt.
+  Source:  https://github.com/ChrisTitusTech/winutil
