@@ -182,6 +182,8 @@ struct Globals {
     gp::RectF groupArea;
     int list = -1;
     int dragSlider = -1;
+    bool resetOnUp = false;             // second press of a double click on a slider: it resets, unless the mouse drags it
+    POINT pressAt{};
 
     const wchar_t* tip = nullptr;                     // the tooltip that is showing, and its place
     gp::RectF tipBox;
@@ -611,7 +613,7 @@ void UpdateHolo() {
         g.engine.FilterMatrix(look.filter);
         g.holo.Update(g.fgWnd, look, h.aimOnly);
     } else {
-        g.holo.Stop();
+        g.holo.End();
     }
 }
 
@@ -4481,8 +4483,16 @@ bool OnKey(WPARAM vk, bool repeat) {
     return false;
 }
 
-void OnLButtonDown(float x, float y) {
-    if (IntroRunning()) { StopIntro(); StartPage(false); ShowEdits(); Redraw(); return; }      // a click skips the opening
+void OnLButtonDown(float x, float y, bool twice = false) {
+    if (IntroRunning()) {                                    // a click skips the opening
+        const bool page = NowMs() - g.introStart > kWelcomeFill;      // the page shows already, so the click is meant for it
+        StopIntro();
+        StartPage(false);
+        ShowEdits();
+        Redraw();
+        if (!page) return;
+    }
+    UpdateWindow(g.hwnd);                                    // what can be clicked is known once it is drawn, and a quick click can come before that
     HideTip();
     StopHotkeyEdit();
     SetFocus(g.hwnd);
@@ -4495,8 +4505,9 @@ void OnLButtonDown(float x, float y) {
     const Hit hit = g.hits[(size_t)idx];   // copy: a redraw rebuilds the hit list
     if (hit.slider >= 0) {
         g.dragSlider = hit.slider;
+        g.resetOnUp = twice;
         SetCapture(g.hwnd);
-        SetSliderFromX(hit.slider, x, y);
+        if (!twice) SetSliderFromX(hit.slider, x, y);
     } else if (hit.click) {
         hit.click();
     }
@@ -4630,6 +4641,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         ScreenToClient(hwnd, &pt);
         const float x = pt.x / g.sc, y = pt.y / g.sc - kTop;
+        if (g.hits.empty() && !IntroRunning()) UpdateWindow(hwnd);        // right after the opening, or the buttons up here would move the window
         return y < 74 && y > -kTop - 1 && HitIndexAt(x, y) < 0 && !IntroRunning() ? HTCAPTION : HTCLIENT;
     }
 
@@ -4708,7 +4720,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.trackingMouse = true;
         }
         MoveLight(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-        if (g.dragSlider >= 0) SetSliderFromX(g.dragSlider, x, y);
+        if (g.dragSlider >= 0) {
+            if (g.resetOnUp && std::abs(GET_X_LPARAM(lp) - g.pressAt.x) + std::abs(GET_Y_LPARAM(lp) - g.pressAt.y) > S(3)) g.resetOnUp = false;
+            if (!g.resetOnUp) SetSliderFromX(g.dragSlider, x, y);
+        }
         else UpdateHover(x, y);
         return 0;
     }
@@ -4770,13 +4785,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_LBUTTONDOWN:
-        OnLButtonDown(GET_X_LPARAM(lp) / g.sc, GET_Y_LPARAM(lp) / g.sc - kTop);
+    case WM_LBUTTONDBLCLK:                                   // the second of two quick clicks is a click like any other
+        g.pressAt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        OnLButtonDown(GET_X_LPARAM(lp) / g.sc, GET_Y_LPARAM(lp) / g.sc - kTop, msg == WM_LBUTTONDBLCLK);
         return 0;
 
     case WM_LBUTTONUP:
         if (g.dragSlider >= 0) {
-            g.dragSlider = -1;
+            const int sid = std::exchange(g.dragSlider, -1);
             ReleaseCapture();
+            if (std::exchange(g.resetOnUp, false) && sid < (int)g.sliders.size()) SetSliderValue(sid, g.sliders[(size_t)sid].def);
             ScheduleSave();
             if (g.page == P_BASS) ApplyBass(false);
             UpdateHover(GET_X_LPARAM(lp) / g.sc, GET_Y_LPARAM(lp) / g.sc - kTop);
@@ -4788,7 +4806,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g.dragSlider >= 0) { g.dragSlider = -1; ScheduleSave(); if (g.page == P_BASS) ApplyBass(false); Redraw(); }
         return 0;
 
-    case WM_LBUTTONDBLCLK:
     case WM_RBUTTONUP: {
         if (IntroRunning()) return 0;
         HideTip();
@@ -4800,10 +4817,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g.dragSlider >= 0) { g.dragSlider = -1; ReleaseCapture(); }
             SetSliderValue(hit.slider, g.sliders[(size_t)hit.slider].def);
             if (g.page == P_BASS) ApplyBass(false);
-        } else if (msg == WM_RBUTTONUP && hit.rclick) {
+        } else if (hit.rclick) {
             hit.rclick();
-        } else if (msg == WM_LBUTTONDBLCLK && hit.click) {
-            hit.click();
         }
         return 0;
     }

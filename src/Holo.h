@@ -21,8 +21,9 @@ public:
     static void Warm() { HoloShader::Warm(); }
     // Starts it or changes its settings. aimOnly: only while the right mouse button is down.
     void Update(HWND game, const HoloLook& look, bool aimOnly);
-    void Stop();
-    State Now() const { return (State)state_.load(); }
+    void Stop();                       // waits until it is over, which can take a second
+    void End();                        // the same without waiting, so the window that calls it keeps reacting. Update() starts it again at any time.
+    State Now() const { return ending_ ? Off : (State)state_.load(); }
     // The last reason it couldn't run, or Off. Stays after Stop(), so it can still be read when the game isn't in front
     // anymore. Goes away once it runs again or its settings change.
     State Problem() const { return (State)problem_.load(); }
@@ -35,7 +36,9 @@ private:
     std::thread thread_;
     HANDLE stop_ = nullptr;
     std::atomic<int> state_{ Off }, problem_{ Off };
-    std::mutex lock_;                  // for the five below
+    std::atomic<bool> ending_ = false;
+    std::mutex lock_;                  // for everything below
+    bool again_ = false, over_ = false;        // again_: wanted again before it was over
     HWND game_ = nullptr;
     HoloLook look_;
     bool aimOnly_ = true;

@@ -86,6 +86,7 @@ and the whole window works with the keyboard. It opens on the page you left.
     behind the sight change too. Windows 10 2004 or newer, SDR only. Recordings keep Rust's own color.
   * On Windows 11 the work runs on the graphics card's compute queue (`HoloCompute.cpp`), because a busy game holds up the normal one. Measured with
     Rust open on an RX 7600: 95% of the pictures were done within 1.6 ms instead of 7.6. Elsewhere the normal queue is used (`HoloShader.cpp`).
+    Its thread runs in Windows' class for display work, so a busy processor doesn't hold it up either.
     Our picture is still one screen refresh behind the game, and Windows itself is slower when the card is full, so an FPS limit in Rust helps.
   * With that switch off, `ColorEngine::SetHolo` adds a matrix to the full-screen Windows color filter instead. Nothing
     is drawn or read then, but everything in the reticle's color changes.

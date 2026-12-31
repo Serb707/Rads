@@ -1,9 +1,11 @@
 #define NOMINMAX
 #include "Holo.h"
 #include "HoloCompute.h"
+#include <avrt.h>
 #include <dcomp.h>
 #include <dxgi1_6.h>
 #include <algorithm>
+#pragma comment(lib, "avrt.lib")
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "dcomp.lib")
@@ -229,20 +231,47 @@ void HoloRemap::Update(HWND game, const HoloLook& look, bool aimOnly) {
         game_ = game;
         look_ = look;
         aimOnly_ = aimOnly;
+        if (ending_ && !over_) {
+            again_ = true;
+            ending_ = false;
+            return;
+        }
     }
+    if (ending_) Stop();                                    // over already, so this is quick
     if (thread_.joinable()) return;
     stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!stop_) return;
     state_ = Waiting;
     stats_ = {};
     cost_ = {};
-    thread_ = std::thread([this] { Run(); });
+    thread_ = std::thread([this] {
+        for (;;) {
+            Run();
+            std::lock_guard l(lock_);
+            if (!again_) { over_ = true; return; }
+            again_ = false;
+            ResetEvent(stop_);
+            state_ = Waiting;
+            stats_ = {};
+            cost_ = {};
+        }
+    });
+}
+
+void HoloRemap::End() {
+    if (!thread_.joinable()) return;
+    std::lock_guard l(lock_);
+    again_ = false;
+    ending_ = true;
+    SetEvent(stop_);
 }
 
 void HoloRemap::Stop() {
-    if (thread_.joinable()) { SetEvent(stop_); thread_.join(); }
+    End();
+    if (thread_.joinable()) thread_.join();
     if (stop_) CloseHandle(stop_);
     stop_ = nullptr;
+    over_ = ending_ = false;
     state_ = Off;
 }
 
@@ -273,6 +302,10 @@ void HoloRemap::Run() {
         state_ = problem_ = OldWindows;
         return;
     }
+    // Windows' own class for display work. Without it a busy game holds this thread up: 1 picture in 100 came 18 ms late, now 0.1.
+    DWORD group = 0;
+    const HANDLE soon = AvSetMmThreadCharacteristicsW(L"DisplayPostProcessing", &group);
+    if (soon) AvSetMmThreadPriority(soon, AVRT_PRIORITY_HIGH);
     // Windows rounds a normal wait of 2 ms up to about 15. This timer keeps to it (needs Windows 10 1803).
     const HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE | SYNCHRONIZE);
     Screen screen;
@@ -362,7 +395,9 @@ void HoloRemap::Run() {
         cost_.cpuWorstMs = std::max(cost_.cpuWorstMs, took);
         if (timed) { ++cost_.gpuFrames; cost_.gpuAverageMs += gpu; cost_.gpuWorstMs = std::max(cost_.gpuWorstMs, gpu); }
     }
+    if (soon) AvRevertMmThreadCharacteristics(soon);
     if (timer) CloseHandle(timer);
+    ShowWindow(window, SW_HIDE);
     screen.Close();
     DestroyWindow(window);
 }
