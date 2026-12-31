@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "Vibrance.h"
+#include "DisplayModes.h"
 #include <windows.h>
 #include <algorithm>
 #include <cmath>
@@ -92,7 +93,13 @@ struct IInterface {
     virtual long   __stdcall Release() = 0;
     virtual Result __stdcall QueryInterface(const wchar_t*, void**) = 0;
 };
-struct IDisplay : IInterface {};   // we only pass it around
+struct IDisplay : IInterface {
+    virtual Result __stdcall ManufacturerID(unsigned*) = 0;
+    virtual Result __stdcall DisplayType(int*) = 0;
+    virtual Result __stdcall ConnectorType(int*) = 0;
+    virtual Result __stdcall Name(const char**) = 0;
+    virtual Result __stdcall EDID(const char**) = 0;
+};
 
 struct IDisplayList : IInterface {
     virtual unsigned __stdcall Size() = 0;
@@ -157,15 +164,124 @@ std::wstring Widen(const char* s) {
 
 template <class T> T Fn(void* p) { return reinterpret_cast<T>(p); }
 
+// The monitor's 128-byte identity block. Windows keeps it in the registry under the monitor's id.
+struct Edid {
+    std::vector<BYTE> raw;
+    std::string Name() const {           // the monitor name descriptor, tag FC
+        for (size_t d = 54; d + 18 <= raw.size() && d < 126; d += 18)
+            if (!raw[d] && !raw[d + 1] && !raw[d + 2] && raw[d + 3] == 0xFC) {
+                std::string s((const char*)&raw[d + 5], 13);
+                s.resize(std::min(s.size(), s.find('\n')));
+                while (!s.empty() && (s.back() == ' ' || !s.back())) s.pop_back();
+                return s;
+            }
+        return {};
+    }
+    bool Matches(const char* hex) const {
+        if (raw.size() < 128 || !hex) return false;
+        size_t n = 0;                    // hex digits compared
+        for (; *hex && n < 256; ++hex) {
+            if (*hex == ' ') continue;
+            const char c = *hex | 0x20;
+            const int v = *hex >= '0' && *hex <= '9' ? *hex - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+            if (v != (n % 2 ? raw[n / 2] & 15 : raw[n / 2] >> 4)) return false;
+            ++n;
+        }
+        return n == 256;
+    }
+};
+
+Edid ReadEdid(const std::wstring& id) {      // \\?\DISPLAY#ABC1234#5&...&UID1#{...}
+    Edid e;
+    const size_t a = id.rfind(L"\\\\?\\", 0) == 0 ? 4 : std::wstring::npos, end = id.rfind(L'#');
+    if (a == std::wstring::npos || end == std::wstring::npos || end <= a) return e;
+    std::wstring key = id.substr(a, end - a);
+    std::replace(key.begin(), key.end(), L'#', L'\\');
+    key = L"SYSTEM\\CurrentControlSet\\Enum\\" + key + L"\\Device Parameters";
+    BYTE buf[2048];
+    DWORD size = sizeof(buf);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, key.c_str(), L"EDID", RRF_RT_REG_BINARY, nullptr, buf, &size) == ERROR_SUCCESS && size >= 128) e.raw.assign(buf, buf + 128);
+    return e;
+}
+
 } // namespace
 
 void HardwareVibrance::Init(bool assumeDefaults) {
-    Shutdown();
+    Restore();
+    Unload();
+    if (!assumeDefaults) saved_.clear();
+    assume_ = assumeDefaults && !loaded_;
+    Enumerate();
+}
+
+void HardwareVibrance::Enumerate() {
+    driver_ = false;
     InitNvidia();
     if (!InitAdlx())   // modern AMD drivers (RDNA3+) only expose displays through ADLX
         InitAmd();
-    if (assumeDefaults)
-        for (auto& t : targets_) t.origV = t.defV;
+    empty_ = targets_.empty() ? empty_ + 1 : 0;
+    MapAdlx(targets_);
+    for (auto& t : targets_) {
+        if (t.id.empty()) t.id = MonitorId(t.device);
+        t.curV = t.origV;
+        auto s = std::find_if(saved_.begin(), saved_.end(), [&](const Saved& x) { return x.id == t.id; });
+        if (s != saved_.end()) {
+            t.origV = std::clamp(s->origV, t.minV, t.maxV);
+            t.touched = true;
+            saved_.erase(s);
+        } else if (assume_) {
+            t.origV = t.defV;
+            t.touched = true;
+        }
+    }
+    if (!targets_.empty()) assume_ = false;
+    for (auto& s : saved_) s.attached = false;
+    DISPLAY_DEVICEW dd{};
+    dd.cb = sizeof(dd);
+    for (DWORD i = 0; !saved_.empty() && EnumDisplayDevicesW(nullptr, i, &dd, 0); ++i, dd.cb = sizeof(dd)) {
+        if (!(dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) continue;
+        const std::wstring id = MonitorId(dd.DeviceName);
+        for (auto& s : saved_) if (s.id == id) s.attached = true;
+    }
+}
+
+// ADLX doesn't say which Windows display is which. Match them by the monitor's identity block, then by its name when
+// that name is unique, and trivially when there is one of each. What is left keeps an empty device.
+void HardwareVibrance::MapAdlx(std::vector<Target>& targets) {
+    std::vector<Target*> mine;
+    for (auto& t : targets) if (t.kind == Kind::Adlx) mine.push_back(&t);
+    if (mine.empty()) return;
+
+    struct Screen { std::wstring device, id; Edid edid; };
+    std::vector<Screen> screens;
+    size_t devices = 0;
+    DISPLAY_DEVICEW dd{}, md{};
+    dd.cb = md.cb = sizeof(dd);
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &dd, 0); ++i, dd.cb = sizeof(dd)) {
+        if (!(dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) continue;
+        ++devices;
+        for (DWORD k = 0; EnumDisplayDevicesW(dd.DeviceName, k, &md, EDD_GET_DEVICE_INTERFACE_NAME); ++k, md.cb = sizeof(md))
+            if (md.StateFlags & DISPLAY_DEVICE_ACTIVE) screens.push_back({ dd.DeviceName, md.DeviceID, ReadEdid(md.DeviceID) });
+    }
+    if (mine.size() == 1 && devices == 1 && screens.size() == 1) { mine[0]->device = screens[0].device; return; }
+
+    auto info = [](const Target* t, bool edid) {
+        const char* s = nullptr;
+        auto* d = static_cast<adlx::IDisplay*>(t->adlxDisplay);
+        return d && adlx::Ok(edid ? d->EDID(&s) : d->Name(&s)) && s ? std::string(s) : std::string();
+    };
+    for (const bool byEdid : { true, false })
+        for (auto* t : mine) {
+            if (!t->device.empty()) continue;
+            const std::string want = info(t, byEdid);
+            if (want.empty()) continue;
+            const auto fits = [&](const Screen& s) { return byEdid ? s.edid.Matches(want.c_str()) : s.edid.Name() == want; };
+            if (std::count_if(screens.begin(), screens.end(), fits) != 1) continue;
+            if (std::count_if(mine.begin(), mine.end(), [&](const Target* o) { return info(o, byEdid) == want; }) != 1) continue;
+            t->device = std::find_if(screens.begin(), screens.end(), fits)->device;
+        }
+    int n = 0;
+    for (auto* t : mine) if (t->device.empty()) t->id = L"ADLX" + std::to_wstring(n++) + L":" + Widen(info(t, false).c_str());
 }
 
 bool HardwareVibrance::InitAdlx() {
@@ -181,6 +297,7 @@ bool HardwareVibrance::InitAdlx() {
         return false;
     }
 
+    driver_ = true;
     size_t before = targets_.size();
     adlx::IDisplayServices* ds = nullptr;
     adlx::IDisplayList* list = nullptr;
@@ -238,6 +355,7 @@ bool HardwareVibrance::InitNvidia() {
     auto unload  = qi(kNvUnload);
     if (!init || !enumD || !getDvc || !setDvc || init() != 0) { FreeLibrary(mod); return false; }
 
+    driver_ = true;
     size_t before = targets_.size();
     for (unsigned i = 0; i < 16; ++i) {
         void* h = nullptr;
@@ -262,6 +380,7 @@ bool HardwareVibrance::InitNvidia() {
         return false;
     }
     nvMod_ = mod;
+    nvGet_ = reinterpret_cast<void*>(getDvc);
     nvSet_ = setDvc;
     nvUnload_ = unload;
     return true;
@@ -284,6 +403,7 @@ bool HardwareVibrance::InitAmd() {
     void* ctx = nullptr;
     if (create(AdlAlloc, 1, &ctx) < 0 || !ctx) { FreeLibrary(mod); return false; }
 
+    driver_ = true;
     size_t before = targets_.size();
     int count = 0;
     if (numAd(ctx, &count) >= 0 && count > 0) {
@@ -323,74 +443,143 @@ bool HardwareVibrance::InitAmd() {
     }
     adlMod_ = mod;
     adlCtx_ = ctx;
+    adlGet_ = reinterpret_cast<void*>(colGet);
     adlSet_ = reinterpret_cast<void*>(colSet);
     adlDestroy_ = reinterpret_cast<void*>(destroy);
     return true;
 }
 
+bool HardwareVibrance::ReadLevel(const Target& t, int& v) const {
+    if (t.kind == Kind::Nvidia && nvGet_) {
+        NvDvcInfo info{};
+        info.version = (unsigned)sizeof(NvDvcInfo) | (1u << 16);
+        if (Fn<NvGetDvcInfo>(nvGet_)(t.nvHandle, 0, &info) != 0) return false;
+        v = info.currentLevel;
+        return true;
+    }
+    int cur = 0, def = 0, mn = 0, mx = 0, step = 0;
+    if (t.kind == Kind::Amd && adlGet_) {
+        if (Fn<AdlColorGet>(adlGet_)(adlCtx_, t.adlAdapter, t.adlDisplay, ADL_DISPLAY_COLOR_SATURATION, &cur, &def, &mn, &mx, &step) < 0) return false;
+        v = cur;
+        return true;
+    }
+    if (t.kind == Kind::Adlx && t.adlxColor && adlx::Ok(static_cast<adlx::ICustomColor*>(t.adlxColor)->GetSaturation(&cur))) {
+        v = cur;
+        return true;
+    }
+    return false;
+}
+
+bool HardwareVibrance::Send(Target& t, int v) {
+    if (t.kind == Kind::Nvidia && nvSet_) return Fn<NvSetDvcLevel>(nvSet_)(t.nvHandle, 0, v) == 0;
+    if (t.kind == Kind::Amd && adlSet_)
+        return Fn<AdlColorSet>(adlSet_)(adlCtx_, t.adlAdapter, t.adlDisplay, ADL_DISPLAY_COLOR_SATURATION, v) >= 0;
+    return t.kind == Kind::Adlx && t.adlxColor && adlx::Ok(static_cast<adlx::ICustomColor*>(t.adlxColor)->SetSaturation(v));
+}
+
 bool HardwareVibrance::SetLevel(Target& t, int v) {
-    if (t.curV == v) return true;
-    int rc = -1;
-    if (t.kind == Kind::Nvidia && nvSet_)
-        rc = Fn<NvSetDvcLevel>(nvSet_)(t.nvHandle, 0, v);
-    else if (t.kind == Kind::Amd && adlSet_)
-        rc = Fn<AdlColorSet>(adlSet_)(adlCtx_, t.adlAdapter, t.adlDisplay, ADL_DISPLAY_COLOR_SATURATION, v);
-    else if (t.kind == Kind::Adlx && t.adlxColor)
-        rc = adlx::Ok(static_cast<adlx::ICustomColor*>(t.adlxColor)->SetSaturation(v)) ? 0 : -1;
-    const bool ok = (t.kind == Kind::Nvidia || t.kind == Kind::Adlx) ? rc == 0 : rc >= 0;
-    if (ok) t.curV = v;
-    return ok;
+    if (t.sent && t.curV == v) { t.failed = false; return true; }
+    if (!t.touched && ReadLevel(t, t.curV)) t.origV = t.curV;      // may have been changed while we were off
+    if (Send(t, v) || Send(t, v)) {
+        t.curV = v;
+        t.sent = t.touched = true;
+        t.failed = false;
+        return true;
+    }
+    t.sent = false;
+    t.failed = true;
+    ReadLevel(t, t.curV);
+    return false;
+}
+
+bool HardwareVibrance::RestoreLevel(Target& t) {
+    if (!t.touched) { t.failed = false; return true; }
+    if (!SetLevel(t, t.origV)) return false;
+    t.touched = t.sent = false;
+    return true;
 }
 
 double HardwareVibrance::Apply(int level, const std::wstring& monitor) {
     level = std::clamp(level, 0, 100);
+    auto isOn = [&](const Target& t) { return monitor.empty() || _wcsicmp(t.device.c_str(), monitor.c_str()) == 0; };
 
-    bool monitorKnown = false;
-    if (!monitor.empty())
-        for (const auto& t : targets_)
-            if (!t.broken && _wcsicmp(t.device.c_str(), monitor.c_str()) == 0) monitorKnown = true;
+    // NVAPI levels only cover 50%..100% of the control-panel slider. The filter does the rest, on every display,
+    // so AMD displays beside it stay neutral then.
+    const bool below = level < 50 && std::any_of(targets_.begin(), targets_.end(), [&](const Target& t) { return t.kind == Kind::Nvidia && isOn(t); });
 
-    bool anyOn = false, anyFailed = false;
-    double residual = 1.0;
+    bool anyOk = false, held = false;    // held: the driver may still have a boost we can't change, never put the filter on top
     for (auto& t : targets_) {
-        if (t.broken) continue;
-        const bool on = !monitorKnown || _wcsicmp(t.device.c_str(), monitor.c_str()) == 0;
+        if (!isOn(t)) { RestoreLevel(t); continue; }
         int v;
-        if (!on) {
-            v = t.origV;
-        } else if (t.kind == Kind::Nvidia) {
-            // NVAPI levels only cover 50%..100% of the control-panel slider.
+        if (t.kind == Kind::Nvidia)
             v = level <= 50 ? t.minV : t.minV + (int)std::lround((t.maxV - t.minV) * (level - 50) / 50.0);
-            if (level < 50) residual = level / 50.0;
-        } else {
+        else
             v = level >= 50 ? t.defV + (int)std::lround((t.maxV - t.defV) * (level - 50) / 50.0)
+              : below       ? t.defV
                             : t.minV + (int)std::lround((t.defV - t.minV) * level / 50.0);
-        }
-        if (!SetLevel(t, v)) {
-            t.broken = true;           // driver refused: fall back to the software filter
-            if (on) anyFailed = true;
-            continue;
-        }
-        if (on) anyOn = true;
+        if (SetLevel(t, v)) { anyOk = true; continue; }
+        if (t.curV != t.defV) SetLevel(t, t.defV);     // fall back to the software filter on a neutral driver level
+        if (t.curV != t.defV) held = true;
+        t.failed = true;
     }
-    if (!anyOn || anyFailed) return SoftwareFactor(level);
-    return residual;
+    if (!saved_.empty()) {
+        const std::wstring id = monitor.empty() ? std::wstring() : MonitorId(monitor);
+        for (const auto& s : saved_)
+            if (s.attached && (id.empty() || s.id == id)) held = true;
+    }
+    if (held) return 1.0;
+    if (anyOk) return below ? level / 50.0 : 1.0;
+    return SoftwareFactor(level);
 }
 
 void HardwareVibrance::Restore() {
-    for (auto& t : targets_)
-        if (!t.broken) SetLevel(t, t.origV);
+    for (auto& t : targets_) RestoreLevel(t);
 }
 
 void HardwareVibrance::Invalidate() {
-    for (auto& t : targets_) t.curV = -100000;
+    for (auto& t : targets_) t.sent = false;
+}
+
+bool HardwareVibrance::Matches(const std::wstring& monitor) const {
+    return std::any_of(targets_.begin(), targets_.end(), [&](const Target& t) { return monitor.empty() || _wcsicmp(t.device.c_str(), monitor.c_str()) == 0; });
+}
+
+bool HardwareVibrance::NeedsRetry() const {
+    if (targets_.empty() && driver_ && empty_ < 8) return true;
+    return std::any_of(targets_.begin(), targets_.end(), [](const Target& t) { return t.failed; }) ||
+           std::any_of(saved_.begin(), saved_.end(), [](const Saved& s) { return s.attached; });
+}
+
+std::vector<std::pair<std::wstring, int>> HardwareVibrance::SaveOriginals() const {
+    std::vector<std::pair<std::wstring, int>> out;
+    for (const auto& t : targets_) if (t.touched) out.emplace_back(t.id, t.origV);
+    for (const auto& s : saved_) out.emplace_back(s.id, s.origV);
+    return out;
+}
+
+void HardwareVibrance::LoadOriginals(const std::vector<std::pair<std::wstring, int>>& originals) {
+    saved_.clear();
+    for (const auto& o : originals) saved_.push_back({ o.first, o.second, false });
+    loaded_ = true;
+}
+
+void HardwareVibrance::RefreshTargets() {
+    for (const auto& t : targets_)
+        if (t.touched) saved_.push_back({ t.id, t.origV, false });
+    Unload();
+    Enumerate();
 }
 
 void HardwareVibrance::Shutdown(bool restore) {
-    if (restore && !targets_.empty()) {
+    if (restore) {
         Invalidate();
         Restore();
     }
+    Unload();
+    saved_.clear();
+}
+
+void HardwareVibrance::Unload() {
     for (auto& t : targets_) {
         if (t.adlxColor) static_cast<adlx::ICustomColor*>(t.adlxColor)->Release();
         if (t.adlxDisplay) static_cast<adlx::IDisplay*>(t.adlxDisplay)->Release();
@@ -403,13 +592,13 @@ void HardwareVibrance::Shutdown(bool restore) {
     if (adlMod_) FreeLibrary((HMODULE)adlMod_);
     if (nvUnload_) Fn<NvUnload>(nvUnload_)();
     if (nvMod_) FreeLibrary((HMODULE)nvMod_);
-    nvMod_ = adlMod_ = adlCtx_ = nvSet_ = nvUnload_ = adlSet_ = adlDestroy_ = nullptr;
+    nvMod_ = adlMod_ = adlCtx_ = nvGet_ = nvSet_ = nvUnload_ = adlGet_ = adlSet_ = adlDestroy_ = nullptr;
 }
 
 std::wstring HardwareVibrance::BackendName() const {
     bool nv = false, amd = false, adlxUsed = false;
     for (const auto& t : targets_) {
-        if (t.broken) continue;
+        if (t.failed) continue;
         if (t.kind == Kind::Nvidia) nv = true;
         else if (t.kind == Kind::Adlx) adlxUsed = true;
         else amd = true;

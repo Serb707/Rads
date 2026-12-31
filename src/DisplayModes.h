@@ -17,7 +17,15 @@ bool FindBestMode(const std::wstring& dev, int w, int h, int hz, DisplayMode& ou
 bool TestMode(const std::wstring& dev, const DisplayMode& m);
 bool SetModeTemporary(const std::wstring& dev, const DisplayMode& m);   // not saved; Windows restores it later
 bool SetModePermanent(const std::wstring& dev, const DisplayMode& m);   // saved as the desktop mode
-void RestoreSavedMode(const std::wstring& dev);                         // back to the saved desktop mode
+bool RestoreSavedMode(const std::wstring& dev);                         // back to the saved desktop mode; false = try again
+
+// Crash recovery: one line per display that is on a mode we set temporarily ("device|w|h|hz|w|h|hz": original, ours).
+std::vector<std::wstring> SaveOriginalModes();
+// Puts those displays back, but only where our mode is still on. Returns how many were put back.
+int RecoverModes(const std::vector<std::wstring>& saved);
+
+std::wstring MonitorId(const std::wstring& dev);    // the monitor's own path, stays the same when Windows renumbers displays
+bool IsHdrOn(const std::wstring& dev);
 
 // Stretch: when on, modes set by SetModeTemporary / SetModePermanent ask the driver for stretched
 // output (GPU scaling), so a lower resolution fills the whole panel with no black bars.

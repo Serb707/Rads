@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "ColorEngine.h"
+#include "DisplayModes.h"
 #include <windows.h>
 #include <magnification.h>
 #include <algorithm>
@@ -59,6 +60,36 @@ bool GetRamp(const std::wstring& device, unsigned short ramp[3][256]) {
     return ok != FALSE;
 }
 
+bool IsLinear(const unsigned short r[3][256]) {
+    for (int c = 0; c < 3; ++c)
+        for (int i = 0; i < 256; ++i) if (r[c][i] != i * 257) return false;
+    return true;
+}
+
+std::wstring RampText(const unsigned short r[3][256]) {
+    if (IsLinear(r)) return L"-";
+    std::wstring s;
+    for (int c = 0; c < 3; ++c)
+        for (int i = 0; i < 256; ++i) for (int d = 12; d >= 0; d -= 4) s += L"0123456789abcdef"[(r[c][i] >> d) & 15];
+    return s;
+}
+
+bool ParseRamp(const std::wstring& s, unsigned short r[3][256]) {
+    LinearRamp(r);
+    if (s == L"-") return true;
+    if (s.size() != 3 * 256 * 4) return false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const wchar_t c = s[i];
+        const int v = c >= L'0' && c <= L'9' ? c - L'0' : c >= L'a' && c <= L'f' ? c - L'a' + 10 : -1;
+        if (v < 0) return false;
+        unsigned short& out = r[i / 1024][i / 4 % 256];
+        out = (unsigned short)(out << 4 | v);
+    }
+    for (int c = 0; c < 3; ++c)          // a ramp that never leaves black would make the screen unreadable
+        if (r[c][255] < 0x2000) return false;
+    return true;
+}
+
 // 3x3 matrices in column-vector form: out = A * in.
 struct M3 { double m[3][3]; };
 
@@ -107,12 +138,53 @@ M3 HoloMatrix(int color, int target, int strength) {
 
 void ColorEngine::Init(bool assumeDefaults) {
     hw_.Init(assumeDefaults);
-    assumeLinear_ = assumeDefaults;
-    RefreshMonitors();
+    if (!assumeDefaults) saved_.clear();
+    assumeLinear_ = assumeDefaults && !loaded_;
+    ScanMonitors();
     assumeLinear_ = false;
 }
 
+// "1", then "G|id|ramp" for gamma and "V|id|level" for vibrance.
+std::vector<std::wstring> ColorEngine::SaveOriginals() const {
+    std::vector<std::wstring> out{ L"1" };
+    for (const auto& m : mons_) if (m.touched) out.push_back(L"G|" + m.id + L"|" + RampText(m.orig));
+    for (const auto& s : saved_) out.push_back(L"G|" + s.id + L"|" + RampText(s.orig));
+    for (const auto& [id, level] : hw_.SaveOriginals()) out.push_back(L"V|" + id + L"|" + std::to_wstring(level));
+    return out;
+}
+
+bool ColorEngine::LoadOriginals(const std::vector<std::wstring>& saved) {
+    if (saved.empty() || saved[0] != L"1") return false;
+    std::vector<std::pair<std::wstring, int>> levels;
+    saved_.clear();
+    for (const auto& line : saved) {
+        const size_t bar = line.rfind(L'|');
+        if (bar == std::wstring::npos || bar < 3 || line[1] != L'|') continue;
+        const std::wstring id = line.substr(2, bar - 2), value = line.substr(bar + 1);
+        if (line[0] == L'G') {
+            Saved s;
+            s.id = id;
+            if (!ParseRamp(value, s.orig)) LinearRamp(s.orig);     // damaged: the plain default is the best guess
+            saved_.push_back(std::move(s));
+        } else if (line[0] == L'V') {
+            levels.emplace_back(id, _wtoi(value.c_str()));
+        }
+    }
+    hw_.LoadOriginals(levels);
+    return loaded_ = true;
+}
+
 void ColorEngine::RefreshMonitors() {
+    if (ScanMonitors()) { hw_.RefreshTargets(); retryAt_ = 0; retryWait_ = 2000; }
+}
+
+void ColorEngine::RefreshHardware() {
+    ScanMonitors();
+    hw_.RefreshTargets();
+    Invalidate();
+}
+
+bool ColorEngine::ScanMonitors() {
     std::vector<Mon> fresh;
     DISPLAY_DEVICEW dd{};
     dd.cb = sizeof(dd);
@@ -124,17 +196,64 @@ void ColorEngine::RefreshMonitors() {
         md.cb = sizeof(md);
         m.friendly = EnumDisplayDevicesW(dd.DeviceName, 0, &md, 0) ? md.DeviceString : dd.DeviceString;
 
+        m.id = MonitorId(m.device);
         // Keep the original ramp we captured earlier; never re-capture one we modified.
-        auto old = std::find_if(mons_.begin(), mons_.end(), [&](const Mon& o) { return o.device == m.device; });
+        auto old = std::find_if(mons_.begin(), mons_.end(), [&](const Mon& o) { return o.id == m.id && o.touched; });
+        auto was = std::find_if(saved_.begin(), saved_.end(), [&](const Saved& s) { return s.id == m.id; });
+        const bool read = GetRamp(m.device, m.orig);
         if (old != mons_.end()) {
             std::memcpy(m.orig, old->orig, sizeof(m.orig));
-        } else if (assumeLinear_ || !GetRamp(m.device, m.orig)) {
+            m.touched = true;
+        } else if (was != saved_.end()) {
+            std::memcpy(m.orig, was->orig, sizeof(m.orig));
+            m.touched = true;
+            saved_.erase(was);
+        } else if (assumeLinear_ || !read) {
             LinearRamp(m.orig);
+            m.touched = assumeLinear_;
+        } else {
+            // Another monitor on the same output can inherit the ramp we made for the one before it.
+            for (const auto& o : mons_)
+                if (o.device == m.device && o.touched && o.hasBack && std::memcmp(o.back, m.orig, sizeof(m.orig)) == 0) {
+                    std::memcpy(m.orig, o.orig, sizeof(m.orig));
+                    m.touched = true;
+                    break;
+                }
         }
         std::memcpy(m.desired, m.orig, sizeof(m.desired));
         fresh.push_back(std::move(m));
     }
+    for (const auto& o : mons_)
+        if (o.touched && std::none_of(fresh.begin(), fresh.end(), [&](const Mon& m) { return m.id == o.id; })) {
+            Saved s;
+            s.id = o.id;
+            std::memcpy(s.orig, o.orig, sizeof(s.orig));
+            saved_.push_back(std::move(s));
+        }
+    const bool changed = !std::equal(fresh.begin(), fresh.end(), mons_.begin(), mons_.end(), [](const Mon& a, const Mon& b) { return a.id == b.id && a.device == b.device; });
     mons_ = std::move(fresh);
+    return changed;
+}
+
+bool ColorEngine::Write(Mon& m, const unsigned short ramp[3][256]) {
+    unsigned short cur[3][256];
+    if (m.sent && std::memcmp(m.desired, ramp, sizeof(m.desired)) == 0) {
+        if (m.rejected) return false;
+        if (!m.hasBack || (GetRamp(m.device, cur) && std::memcmp(cur, m.back, sizeof(cur)) == 0)) return true;
+    }
+    std::memmove(m.desired, ramp, sizeof(m.desired));
+    if (!m.touched && GetRamp(m.device, cur)) std::memcpy(m.orig, cur, sizeof(cur));    // may have been changed while we were off
+    m.sent = true;
+    m.rejected = !SetRamp(m.device, m.desired);
+    m.hasBack = !m.rejected && GetRamp(m.device, m.back);
+    if (!m.rejected) m.touched = true;
+    return !m.rejected;
+}
+
+void ColorEngine::RestoreMon(Mon& m) {
+    m.custom = m.sent = false;
+    std::memcpy(m.desired, m.orig, sizeof(m.desired));
+    if (m.touched && SetRamp(m.device, m.desired)) m.touched = false;
 }
 
 std::vector<std::pair<std::wstring, std::wstring>> ColorEngine::Monitors() const {
@@ -145,20 +264,29 @@ std::vector<std::pair<std::wstring, std::wstring>> ColorEngine::Monitors() const
 
 ColorEngine::Result ColorEngine::Apply(const ColorSettings& s, const std::wstring& monitor) {
     Result r;
-    bool known = false;
-    for (const auto& m : mons_)
-        if (_wcsicmp(m.device.c_str(), monitor.c_str()) == 0) known = true;
+    // A chosen display that is gone means the primary one, like for the crosshair and resolution. Empty means all.
+    const std::wstring only = monitor.empty() ? monitor : TargetDevice(monitor);
 
     const bool neutralTone = IsToneNeutral(s);
     for (auto& m : mons_) {
-        const bool on = !known || _wcsicmp(m.device.c_str(), monitor.c_str()) == 0;
-        if (on && !neutralTone) { BuildRamp(s, m.desired); m.custom = true; }
-        else                    { std::memcpy(m.desired, m.orig, sizeof(m.desired)); m.custom = false; }
-        if (!SetRamp(m.device, m.desired) && m.custom) r.gammaOk = false;
+        const bool on = only.empty() || _wcsicmp(m.device.c_str(), only.c_str()) == 0;
+        m.custom = on && !neutralTone;
+        if (m.custom) {
+            unsigned short ramp[3][256];
+            BuildRamp(s, ramp);
+            if (!Write(m, ramp)) r.gammaOk = false;
+        } else if (!on) {
+            RestoreMon(m);
+        } else if (m.touched) {
+            Write(m, m.orig);           // stays ours: a game's own ramp must not become the original
+        }
     }
 
-    const double residual = hw_.Apply(s.vibrance, known ? monitor : std::wstring());
-    r.filterOk = SetFilter(s.saturation / 100.0 * residual, s.hue);
+    active_ = true;
+    level_ = s.vibrance;
+    baseSat_ = s.saturation / 100.0;
+    hwMonitor_ = only;
+    r.filterOk = SetFilter(baseSat_ * hw_.Apply(level_, hwMonitor_), s.hue);
     return r;
 }
 
@@ -211,11 +339,8 @@ bool ColorEngine::SetFilter(double sat, int hueDeg) {
 }
 
 void ColorEngine::Restore() {
-    for (auto& m : mons_) {
-        std::memcpy(m.desired, m.orig, sizeof(m.desired));
-        m.custom = false;
-        SetRamp(m.device, m.desired);
-    }
+    active_ = false;
+    for (auto& m : mons_) RestoreMon(m);
     hw_.Restore();
     SetFilter(1.0, 0);
 }
@@ -223,16 +348,36 @@ void ColorEngine::Restore() {
 void ColorEngine::Reassert() {
     unsigned short cur[3][256];
     for (auto& m : mons_) {
-        if (!m.custom) continue;
-        if (!GetRamp(m.device, cur) || std::memcmp(cur, m.desired, sizeof(cur)) != 0)
-            SetRamp(m.device, m.desired);
+        // Compare with what the driver made of our ramp, it may round values. A refused ramp is not sent again.
+        if (!m.custom || m.rejected || !m.hasBack) continue;
+        if (GetRamp(m.device, cur) && std::memcmp(cur, m.back, sizeof(cur)) != 0) {
+            m.sent = false;
+            Write(m, m.desired);
+        }
     }
+
+    if (!hw_.NeedsRetry()) { retryAt_ = 0; retryWait_ = 2000; return; }
+    const unsigned long long now = GetTickCount64();
+    if (!retryAt_) { retryAt_ = now + retryWait_; return; }
+    if (now < retryAt_) return;
+    retryWait_ = std::min(retryWait_ * 2, 60000ull);
+    retryAt_ = now + retryWait_;
+    hw_.RefreshTargets();
+    if (!active_) { hw_.Restore(); return; }
+    const double sat = baseSat_ * hw_.Apply(level_, hwMonitor_);
+    if (std::fabs(sat - sat_) > 0.0001) SetFilter(sat, hue_);
 }
 
-void ColorEngine::Invalidate() { hw_.Invalidate(); }
+void ColorEngine::Invalidate() {
+    hw_.Invalidate();
+    for (auto& m : mons_) m.sent = false;
+    retryAt_ = 0;
+    retryWait_ = 2000;
+}
 
 void ColorEngine::ResetToLinear() {
-    for (auto& m : mons_) LinearRamp(m.orig);
+    for (auto& m : mons_) { LinearRamp(m.orig); m.touched = true; }
+    for (auto& s : saved_) LinearRamp(s.orig);
     Restore();
 }
 
@@ -241,6 +386,7 @@ void ColorEngine::Detach() {
     SetFilter(1.0, 0);      // the Windows color filter cannot outlive the process
     hw_.Shutdown(false);    // release the driver libraries but keep the vibrance level
     mons_.clear();          // gamma ramps stay as they are
+    saved_.clear();
 }
 
 void ColorEngine::Shutdown() {
