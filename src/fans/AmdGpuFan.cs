@@ -24,9 +24,10 @@ sealed class AmdGpuFan
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FRanges(IntPtr self, out Range a, out Range b);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FQuery(IntPtr self, [MarshalAs(UnmanagedType.LPWStr)] string id, out IntPtr p);
 
-    [DllImport("amdadlx64.dll", CallingConvention = CallingConvention.Cdecl)] static extern int ADLXQueryFullVersion(out ulong v);
-    [DllImport("amdadlx64.dll", CallingConvention = CallingConvention.Cdecl)] static extern int ADLXInitialize(ulong v, out IntPtr sys);
-    [DllImport("amdadlx64.dll", CallingConvention = CallingConvention.Cdecl)] static extern int ADLXTerminate();
+    // System32 only, so a DLL lying somewhere else is never loaded.
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32), DllImport("amdadlx64.dll", CallingConvention = CallingConvention.Cdecl)] static extern int ADLXQueryFullVersion(out ulong v);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32), DllImport("amdadlx64.dll", CallingConvention = CallingConvention.Cdecl)] static extern int ADLXInitialize(ulong v, out IntPtr sys);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32), DllImport("amdadlx64.dll", CallingConvention = CallingConvention.Cdecl)] static extern int ADLXTerminate();
 
     static T M<T>(IntPtr o, int slot) where T : class
     {
@@ -47,7 +48,7 @@ sealed class AmdGpuFan
     public int Max { get; private set; }
     IntPtr gpu, services, perf, fan;
     List<Point> original;
-    bool wasFactory, zeroSupported, zeroOriginal, manual;
+    bool wasFactory, zeroSupported, zeroOriginal, manual, leftBehind;
 
     public static List<AmdGpuFan> Find()
     {
@@ -121,20 +122,28 @@ sealed class AmdGpuFan
         finally { Release(list); }
     }
 
+    static bool Flat(List<Point> c) { return c.Count > 1 && c.TrueForAll(p => p.Speed == c[0].Speed); }
+
+    List<Point> Current()
+    {
+        IntPtr list;
+        if (!Ok(M<FOut>(fan, 4)(fan, out list)) || list == IntPtr.Zero) return null;
+        try { return Read(list); } finally { Release(list); }
+    }
+
     // Remembers the card's own fan curve, so it can be put back exactly.
     bool Remember()
     {
         if (original != null) return true;
         IntPtr list;
         byte b;
-        if (!Ok(M<FOut>(fan, 4)(fan, out list)) || list == IntPtr.Zero) return false;
-        List<Point> now = Read(list);
-        Release(list);
+        List<Point> now = Current();
         if (now == null) return false;
         wasFactory = Ok(M<FPtrByteOut>(services, 4)(services, gpu, out b)) && b != 0;
         zeroSupported = Ok(M<FByteOut>(fan, 8)(fan, out b)) && b != 0;
         zeroOriginal = zeroSupported && Ok(M<FByteOut>(fan, 9)(fan, out b)) && b != 0;
-        if (now.Count > 1 && now.TrueForAll(p => p.Speed == now[0].Speed))
+        leftBehind = Flat(now);
+        if (leftBehind)
         {
             // One speed at every temperature is what this helper sets: left behind by a crash or power
             // cut. The card's defaults are the right thing to go back to then.
@@ -167,8 +176,25 @@ sealed class AmdGpuFan
         bool ok = wasFactory ? Ok(M<FPtr>(services, 5)(services, gpu)) : Write(original);
         if (!ok) ok = Write(original);
         if (zeroSupported) M<FByte>(fan, 10)(fan, (byte)(zeroOriginal ? 1 : 0));
+        if (ok && !Flat(original))                                  // look: is our one-speed curve really gone?
+        {
+            List<Point> now = Current();
+            ok = now != null && !Flat(now);
+        }
         if (ok) manual = false;
         return ok;
+    }
+
+    // After a crash: puts the card's own curve back if ours is still there.
+    public bool Recover()
+    {
+        if (!Remember()) return false;
+        if (!leftBehind) return !manual || Auto();
+        manual = true;
+        if (Flat(original)) wasFactory = true;                      // its defaults are unknown: full tuning reset
+        if (!Auto()) return false;
+        original = null;                                            // read the real curve before the next change
+        return true;
     }
 
     public void Metrics(out float? temp, out float? rpm)
