@@ -16,7 +16,8 @@ inline const Theme kThemes[] = {
     { L"rads",    L"Rads",    0x0C0D0B, 0xF4F5EE, 0xFFDD00, 0xFFDD00 },            // the meter: black case, yellow screen
     { L"reactor", L"Reactor", 0x080D16, 0xEAF3FB, 0x19D3FF, 0x19D3FF },            // the blue light in a reactor pool
     { L"hazmat",  L"Hazmat",  0xEFEEE8, 0x17181A, 0xFF5A1F, 0xFF5A1F, true },      // white suit, orange tape
-};constexpr int kThemeCount = (int)std::size(kThemes);
+};
+constexpr int kThemeCount = (int)std::size(kThemes);
 
 inline int FindTheme(const std::wstring& id) {
     for (int i = 0; i < kThemeCount; ++i) if (id == kThemes[i].id) return i;
@@ -25,7 +26,7 @@ inline int FindTheme(const std::wstring& id) {
 
 struct Palette {
     using C = Gdiplus::Color;
-    C bg, side, card, cardLine, item, itemHot, over, sel, track, toggle, tick;
+    C bg, side, card, cardLine, item, itemHot, over, sel, track, toggle, tick, tip;
     C text, soft, muted, faint, accentA, accentB, accentText, onAccent, on, warn, danger;
 
     static C Rgb(unsigned v) { return C(255, (BYTE)(v >> 16), (BYTE)(v >> 8), (BYTE)v); }
@@ -56,21 +57,23 @@ struct Palette {
         p.text = Rgb(t.text);
         p.accentA = Rgb(t.a);
         p.accentB = Rgb(t.b);
-        const C tint = Mix(p.text, p.accentA, 0.25f), white(255, 255, 255, 255);
+        // Cards stand out by their tone. Only the light theme also gives them a thin line (cardLine).
+        const C tint = Mix(p.text, p.accentA, 0.12f), white(255, 255, 255, 255);
         const float k = t.light ? 0.8f : 1.0f;
-        p.side = t.light ? Mix(p.bg, white, 0.45f) : Mix(p.bg, tint, 0.022f);
-        p.card = t.light ? Mix(p.bg, white, 0.75f) : Mix(p.bg, tint, 0.052f);
-        p.cardLine = Mix(p.bg, tint, 0.10f);
-        p.itemHot = Mix(p.card, tint, 0.03f * k);
-        p.item = Mix(p.card, tint, 0.06f * k);
-        p.over = Mix(p.card, tint, 0.11f * k);
-        p.track = Mix(p.card, tint, 0.13f);
-        p.toggle = Mix(p.card, tint, t.light ? 0.28f : 0.17f);
-        p.tick = Mix(p.card, tint, 0.35f);
-        p.sel = Mix(p.item, p.accentA, 0.16f);
-        p.soft = Mix(p.bg, p.text, 0.86f);
-        p.muted = Readable(Mix(p.bg, p.text, 0.58f), p.text, p.item, 4.5f);
-        p.faint = Readable(Mix(p.bg, p.text, 0.42f), p.text, p.card, 3.6f);
+        p.side = t.light ? Mix(p.bg, white, 0.45f) : Mix(p.bg, tint, 0.03f);
+        p.card = t.light ? Mix(p.bg, white, 0.80f) : Mix(p.bg, tint, 0.068f);
+        p.cardLine = t.light ? Mix(p.bg, p.text, 0.11f) : Mix(p.card, tint, 0.075f);
+        p.itemHot = Mix(p.card, tint, 0.045f * k);
+        p.item = Mix(p.card, tint, 0.065f * k);
+        p.over = Mix(p.card, tint, 0.125f * k);
+        p.track = Mix(p.card, tint, 0.16f);
+        p.toggle = Mix(p.card, tint, 0.10f);
+        p.tick = Readable(Mix(p.card, p.text, 0.34f), p.text, p.over, 3.0f);     // outline of a switch that is off, and of colors
+        p.sel = Mix(p.item, p.accentA, t.light ? 0.13f : 0.15f);
+        p.tip = Mix(p.card, p.text, t.light ? 0.0f : 0.14f);
+        p.soft = Mix(p.bg, p.text, 0.88f);
+        p.muted = Readable(Mix(p.bg, p.text, 0.64f), p.text, p.over, 5.2f);
+        p.faint = Readable(Mix(p.bg, p.text, 0.50f), p.text, p.over, 4.5f);
         p.accentText = Readable(p.accentA, p.text, p.item, 4.5f);
         // White or near black on the accents, whichever is readable across the whole gradient.
         const C ink(255, 12, 13, 18);
