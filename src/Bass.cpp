@@ -6,9 +6,12 @@
 #include <functiondiscoverykeys_devpkey.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <optional>
 
 using Microsoft::WRL::ComPtr;
 
@@ -43,7 +46,7 @@ DWORD WriteAll(const std::wstring& path, const std::string& data) {
     if (h == INVALID_HANDLE_VALUE) return GetLastError();
     DWORD n = 0;
     const bool ok = data.empty() || (WriteFile(h, data.data(), (DWORD)data.size(), &n, nullptr) && n == data.size());
-    DWORD err = ok ? 0 : GetLastError();
+    DWORD err = ok && FlushFileBuffers(h) ? 0 : GetLastError();
     CloseHandle(h);
     // Equalizer APO may be reading the file at this very moment
     for (int i = 0; !err; ++i) {
@@ -56,18 +59,6 @@ DWORD WriteAll(const std::wstring& path, const std::string& data) {
     return err;
 }
 
-std::string WithoutBlock(std::string text) {
-    for (;;) {
-        const size_t a = text.find(kBegin);
-        if (a == std::string::npos) return text;
-        const size_t e = text.find(kEnd, a);
-        if (e == std::string::npos) { text.erase(a); return text; }
-        size_t b = e + std::strlen(kEnd);
-        while (b < text.size() && (text[b] == '\r' || text[b] == '\n')) ++b;
-        text.erase(a, b - a);
-    }
-}
-
 std::vector<std::string> Lines(const std::string& text) {
     std::vector<std::string> v;
     for (size_t a = 0; a < text.size();) {
@@ -77,6 +68,32 @@ std::vector<std::string> Lines(const std::string& text) {
         a = e + 1;
     }
     return v;
+}
+
+std::string Trimmed(const std::string& l) {
+    const size_t a = l.find_first_not_of(" \t\r\n");
+    return a == std::string::npos ? std::string() : l.substr(a, l.find_last_not_of(" \t\r\n") + 1 - a);
+}
+
+// Takes our block out of config.txt, line by line: whatever isn't ours stays, also between the marks. Without the end mark it
+// stops at the first line that isn't ours. device: which output the block was for, empty if it had no Device line.
+std::string WithoutBlock(const std::string& text, bool* found = nullptr, std::string* device = nullptr) {
+    const std::vector<std::string> lines = Lines(text);
+    std::string out;
+    bool in = false;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const std::string l = Trimmed(lines[i]);
+        if (l == kBegin) { in = true; if (found) *found = true; continue; }
+        if (l == kEnd) { in = false; continue; }
+        if (in) {
+            if (l.rfind("Device: {", 0) == 0 && device) *device = l.substr(8);
+            if (l == "Include: SerbiaWare Bass.txt" || l == "Device: all" || l.rfind("Device: {", 0) == 0 ||
+                (l.rfind("# Turn it off in ", 0) == 0 && l.ends_with(" to remove these lines."))) continue;
+            in = std::any_of(lines.begin() + (ptrdiff_t)i, lines.end(), [](const std::string& x) { return Trimmed(x) == kEnd; });
+        }
+        out += lines[i];
+    }
+    return out;
 }
 
 // Equalizer APO's installer leaves an example in config.txt that turns everything down by 6 dB. While our boost is on
@@ -102,6 +119,8 @@ SoundSettings Clamped(SoundSettings s) {
     s.gain = std::clamp(s.gain, 0, 24);
     s.hz = std::clamp(s.hz, 50, 300);
     s.cut = std::clamp(s.cut, 50, 300);
+    s.strength = std::clamp(s.strength, 0, 100);
+    s.protect = true;
     return s;
 }
 
@@ -129,19 +148,24 @@ std::wstring IdOf(IMMDevice* d) {
 
 ComPtr<IMMDevice> DefaultOutput(IMMDeviceEnumerator* all) {
     ComPtr<IMMDevice> d;
-    all->GetDefaultAudioEndpoint(eRender, eConsole, &d);
+    if (all) all->GetDefaultAudioEndpoint(eRender, eConsole, &d);
     return d;
 }
 
-ComPtr<IPropertyStore> EffectSettings(IMMDevice* d, DWORD access) {
+ComPtr<IMMDeviceEnumerator> Outputs() {
+    ComPtr<IMMDeviceEnumerator> all;
+    CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&all));
+    return all;
+}
+
+HRESULT EffectSettings(IMMDevice* d, DWORD access, ComPtr<IPropertyStore>& user) {
     ComPtr<IAudioSystemEffectsPropertyStore> fx;
-    ComPtr<IPropertyStore> user;
     PROPVARIANT which;
     PropVariantInit(&which);
     which.vt = (VARTYPE)VT_CLSID;
     which.puuid = const_cast<GUID*>(&kWinFx);
-    if (d && SUCCEEDED(d->Activate(__uuidof(IAudioSystemEffectsPropertyStore), CLSCTX_INPROC_SERVER, &which, &fx))) fx->OpenUserPropertyStore(access, &user);
-    return user;
+    const HRESULT hr = d ? d->Activate(__uuidof(IAudioSystemEffectsPropertyStore), CLSCTX_INPROC_SERVER, &which, &fx) : E_POINTER;
+    return FAILED(hr) ? hr : fx->OpenUserPropertyStore(access, user.ReleaseAndGetAddressOf());
 }
 
 int GetInt(IPropertyStore* p, const PROPERTYKEY& k, int none) {
@@ -153,14 +177,205 @@ int GetInt(IPropertyStore* p, const PROPERTYKEY& k, int none) {
     return r;
 }
 
-HRESULT SetInt(IPropertyStore* p, const PROPERTYKEY& k, int value, bool isBool = false) {
-    PROPVARIANT v;
-    PropVariantInit(&v);
-    v.vt = (VARTYPE)(isBool ? VT_BOOL : VT_I4);
-    if (isBool) v.boolVal = value ? VARIANT_TRUE : VARIANT_FALSE; else v.lVal = value;
-    return p->SetValue(k, v);
+// Opens the settings of one output. The tests put a made-up store here.
+using OpenFx = std::function<HRESULT(DWORD access, ComPtr<IPropertyStore>&)>;
+OpenFx SettingsOf(const std::wstring& id) {
+    return [id](DWORD access, ComPtr<IPropertyStore>& p) {
+        const ComPtr<IMMDeviceEnumerator> all = Outputs();
+        ComPtr<IMMDevice> d;
+        const HRESULT hr = all ? all->GetDevice(id.c_str(), &d) : E_FAIL;
+        return FAILED(hr) ? hr : EffectSettings(d.Get(), access, p);
+    };
 }
 
+int FxResult(HRESULT hr) {
+    return SUCCEEDED(hr) ? BASS_OK : hr == E_ACCESSDENIED || hr == STG_E_ACCESSDENIED ? BASS_FX_DENIED
+         : hr == E_NOINTERFACE || hr == E_NOTIMPL || hr == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) ? BASS_UNSUPPORTED : BASS_FAILED;
+}
+
+// Every setting Rads writes. type 0: the output has no such value.
+struct FxValue { VARTYPE type = 0; unsigned long long raw = 0; };
+enum { FX_LOUD, FX_GAIN, FX_HZ, FX_MODE, FX_RECOVER, FX_COUNT };
+using FxValues = std::array<FxValue, FX_COUNT>;
+const PROPERTYKEY* const kFxKeys[FX_COUNT] = { &kFxLoudness, &kFxBassGain, &kFxBassHz, &kFxBassMode, &kFxRecover };
+constexpr int kFxPlain[FX_COUNT] = { 0, 2, 80, 0, 4 };          // what Windows does without a value
+
+FxValue Fx(int key, int v) { return { (VARTYPE)(key == FX_LOUD ? VT_BOOL : VT_I4), (unsigned)v }; }
+int Num(const FxValues& v, int key) { return v[key].type ? (int)v[key].raw : kFxPlain[key]; }
+bool Same(const FxValue& a, const FxValue& b) { return !a.type == !b.type && a.raw == b.raw; }
+bool Same(const FxValues& a, const FxValues& b) { for (int k = 0; k < FX_COUNT; ++k) if (!Same(a[k], b[k])) return false; return true; }
+
+HRESULT ReadFx(IPropertyStore* p, FxValues& out) {
+    out = {};
+    for (int k = 0; k < FX_COUNT; ++k) {
+        PROPVARIANT v;
+        PropVariantInit(&v);
+        const HRESULT hr = p->GetValue(*kFxKeys[k], &v);
+        const VARTYPE vt = v.vt;
+        if (SUCCEEDED(hr)) {
+            if (vt == VT_BOOL) out[k] = { vt, v.boolVal ? 1ull : 0 };
+            else if (vt == VT_I4 || vt == VT_UI4 || vt == VT_R4 || vt == VT_INT || vt == VT_UINT) out[k] = { vt, v.ulVal };
+            else if (vt != VT_EMPTY) out[k].type = VT_ILLEGAL;
+        }
+        PropVariantClear(&v);
+        if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) return hr;
+        if (out[k].type == VT_ILLEGAL) return E_NOTIMPL;         // couldn't be put back later, so don't touch it
+    }
+    return S_OK;
+}
+
+// Writes what differs, then opens the settings again to see if they stayed. plain: write Windows' normal value instead of deleting one.
+HRESULT WriteFx(const OpenFx& open, const FxValues& want, bool plain = false) {
+    ComPtr<IPropertyStore> p;
+    FxValues now;
+    HRESULT hr = open(STGM_READWRITE, p);
+    if (SUCCEEDED(hr)) hr = ReadFx(p.Get(), now);
+    FxValues goal = want;
+    for (int k = 0; plain && k < FX_COUNT; ++k) if (!goal[k].type && now[k].type) goal[k] = Fx(k, kFxPlain[k]);
+    bool changed = false;
+    for (int k = 0; SUCCEEDED(hr) && k < FX_COUNT; ++k) {
+        if (Same(now[k], goal[k])) continue;
+        PROPVARIANT v;
+        PropVariantInit(&v);
+        v.vt = goal[k].type;
+        if (v.vt == VT_BOOL) v.boolVal = goal[k].raw ? VARIANT_TRUE : VARIANT_FALSE; else if (v.vt) v.ulVal = (ULONG)goal[k].raw;
+        hr = p->SetValue(*kFxKeys[k], v);
+        changed = true;
+    }
+    if (FAILED(hr) || !changed) return hr;
+    if (FAILED(hr = p->Commit())) return hr;
+    p.Reset();
+    if (SUCCEEDED(hr = open(STGM_READ, p))) hr = ReadFx(p.Get(), now);
+    return FAILED(hr) ? hr : Same(now, goal) ? S_OK : E_FAIL;
+}
+HRESULT PutBack(const OpenFx& open, const FxValues& v) {
+    const HRESULT hr = WriteFx(open, v);
+    return SUCCEEDED(hr) ? hr : WriteFx(open, v, true);
+}
+
+// What an output was set to before Rads first changed it, one line per output. A line stays until the output has it back.
+std::wstring g_soundDir;
+struct Saved { std::string id; FxValues v; };
+
+std::string Narrow(const std::wstring& w) { std::string s; for (wchar_t c : w) s += c < 128 ? (char)c : '?'; return s; }
+
+DWORD LoadSaved(std::vector<Saved>& all) {
+    all.clear();
+    if (g_soundDir.empty()) return ERROR_PATH_NOT_FOUND;
+    std::string text;
+    const DWORD err = ReadAll(g_soundDir + L"\\Sound before Rads.txt", text);
+    if (err) return err == ERROR_FILE_NOT_FOUND ? 0 : err;
+    for (const std::string& line : Lines(text)) {
+        char id[200];
+        unsigned t[FX_COUNT];
+        Saved s;
+        if (line[0] == '#' || sscanf_s(line.c_str(), "%199s %u:%llu %u:%llu %u:%llu %u:%llu %u:%llu", id, (unsigned)sizeof(id), &t[0], &s.v[0].raw, &t[1], &s.v[1].raw,
+                                       &t[2], &s.v[2].raw, &t[3], &s.v[3].raw, &t[4], &s.v[4].raw) != 1 + 2 * FX_COUNT) continue;
+        for (int k = 0; k < FX_COUNT; ++k) s.v[k].type = (VARTYPE)t[k];
+        s.id = id;
+        all.push_back(s);
+    }
+    return 0;
+}
+
+DWORD StoreSaved(const std::vector<Saved>& all) {
+    const std::wstring path = g_soundDir + L"\\Sound before Rads.txt";
+    if (all.empty()) return DeleteFileW(path.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND ? 0 : GetLastError();
+    std::string text = "# Your sound settings from before Rads changed them. Off in Rads puts them back.\r\n";
+    for (const Saved& s : all) {
+        text += s.id;
+        for (const FxValue& v : s.v) text += " " + std::to_string(v.type) + ":" + std::to_string(v.raw);
+        text += "\r\n";
+    }
+    return WriteAll(path, text);
+}
+
+const Saved* Find(const std::vector<Saved>& all, const std::string& id) {
+    for (const Saved& s : all) if (s.id == id) return &s;
+    return nullptr;
+}
+
+// The versions before there was a saved file set the fastest recovery, which Windows' own window doesn't offer.
+bool LooksOurs(const FxValues& v) { return Num(v, FX_RECOVER) == 1 && (Num(v, FX_LOUD) || Num(v, FX_MODE)); }
+
+FxValues TurnedOff(FxValues v) {
+    if (Num(v, FX_LOUD)) v[FX_LOUD] = Fx(FX_LOUD, 0);
+    if (Num(v, FX_MODE)) v[FX_MODE] = Fx(FX_MODE, 0);
+    return v;
+}
+
+int RecoveryOf(int strength) { return strength < 25 ? 3 : strength < 75 ? 2 : 1; }
+
+// Off without saved values (an output an older version changed) turns off both effects and leaves the rest alone.
+int ApplyWindows(const OpenFx& open, const std::wstring& wid, const SoundSettings& in) {
+    const SoundSettings s = Clamped(in);
+    const std::string id = Narrow(wid);
+    const int step = s.mode == SOUND_BASS ? std::clamp((s.gain + 1) / 3, 0, 7) : 0;
+    std::vector<Saved> all;
+    if (LoadSaved(all)) return BASS_NO_BACKUP;
+    const Saved* saved = Find(all, id);
+    ComPtr<IPropertyStore> p;
+    FxValues before;
+    HRESULT hr = open(STGM_READ, p);
+    if (SUCCEEDED(hr)) hr = ReadFx(p.Get(), before);
+    if (FAILED(hr)) return FxResult(hr);
+    p.Reset();
+
+    auto forget = [&] { std::erase_if(all, [&](const Saved& x) { return x.id == id; }); return StoreSaved(all); };
+    if (!step && s.mode != SOUND_STEPS) {
+        hr = saved ? PutBack(open, saved->v) : WriteFx(open, TurnedOff(before));
+        if (SUCCEEDED(hr)) return saved && forget() ? BASS_NO_BACKUP : BASS_OK;
+    } else {
+        const bool fresh = !saved;
+        if (fresh) {
+            all.push_back({ id, LooksOurs(before) ? TurnedOff(before) : before });
+            if (StoreSaved(all)) return BASS_NO_BACKUP;          // nothing was changed yet
+            saved = &all.back();
+        }
+        FxValues want = saved->v;
+        want[FX_LOUD] = Fx(FX_LOUD, !step);
+        want[FX_MODE] = Fx(FX_MODE, step ? 2 : 1);
+        want[FX_HZ] = Fx(FX_HZ, step ? s.hz : s.cut);
+        if (step) want[FX_GAIN] = Fx(FX_GAIN, step); else want[FX_RECOVER] = Fx(FX_RECOVER, RecoveryOf(s.strength));
+        hr = WriteFx(open, want);
+        if (SUCCEEDED(hr)) return BASS_OK;
+        if (SUCCEEDED(PutBack(open, before))) { if (fresh) forget(); }
+        return FxResult(hr);
+    }
+    PutBack(open, before);
+    return FxResult(hr);
+}
+
+// Puts an output back, but only if Rads changed it.
+int RestoreWindows(const OpenFx& open, const std::wstring& id, bool* was = nullptr) {
+    std::vector<Saved> all;
+    if (LoadSaved(all)) return BASS_NO_BACKUP;
+    bool ours = Find(all, Narrow(id)) != nullptr;
+    if (!ours) {
+        ComPtr<IPropertyStore> p;
+        FxValues v;
+        ours = SUCCEEDED(open(STGM_READ, p)) && SUCCEEDED(ReadFx(p.Get(), v)) && LooksOurs(v);
+    }
+    if (was) *was = ours;
+    return ours ? ApplyWindows(open, id, {}) : BASS_OK;
+}
+
+SoundState ReadState(const FxValues& v, SoundSettings& now) {
+    const int bass = Num(v, FX_MODE), hz = std::clamp(Num(v, FX_HZ), 50, 300), rec = Num(v, FX_RECOVER);
+    const bool loud = Num(v, FX_LOUD) != 0;
+    if (bass == 2) {
+        const int step = Num(v, FX_GAIN);
+        now.mode = SOUND_BASS;
+        now.gain = 3 * (step >= 1 && step <= 7 ? step : 2);      // 6 dB is what Windows uses if there is no valid value
+        now.hz = hz;
+        return loud ? SoundState::PartlyOn : SoundState::Bass;
+    }
+    if (!loud && bass != 1) return SoundState::Off;
+    now.mode = SOUND_STEPS;
+    if (bass == 1) now.cut = hz;
+    if (rec >= 1 && rec <= 3) now.strength = (3 - rec) * 50;
+    return loud && bass == 1 && rec >= 1 && rec <= 3 ? SoundState::Footsteps : SoundState::PartlyOn;
+}
 // Which effects Windows loads for an output, from its registry key.
 struct Loaded { bool windows = false, apo = false, off = false; };
 Loaded LoadedEffects(const std::wstring& id) {
@@ -204,55 +419,75 @@ constexpr short kMeasured[7][21] = {
 
 // -------------------------------------------------------- Equalizer APO ----
 
-bool ParseArgs(const wchar_t* text, SoundSettings& s) {
-    int v[5]{};
-    if (swscanf_s(text, L"%d %d %d %d %d", &v[0], &v[1], &v[2], &v[3], &v[4]) != 5) return false;
-    s.mode = v[0]; s.gain = v[1]; s.hz = v[2]; s.cut = v[3]; s.protect = v[4] != 0;
-    s = Clamped(s);
-    return true;
+// "{...}" of an output's ID, which is how Equalizer APO tells outputs apart. Empty if it isn't one: this also comes from a command line.
+std::string GuidOf(const std::wstring& id) {
+    const size_t at = id.rfind(L'{');
+    std::string g = at == std::wstring::npos ? "" : Narrow(id.substr(at));
+    while (!g.empty() && g.back() == ' ') g.pop_back();
+    return g.size() == 38 && g.back() == '}' && g.find_first_not_of("0123456789abcdefABCDEF-", 1) == 37 ? g : "";
 }
 
-// old: the file is from a version that had other settings.
-SoundSettings ReadApo(bool* old = nullptr) {
+// How many of the numbers were there: 5 from versions without a strength, 0 if they make no sense.
+int ParseArgs(const wchar_t* text, SoundSettings& s) {
+    int v[6]{ 0, 0, 0, 0, 0, 100 };
+    const int n = swscanf_s(text, L"%d %d %d %d %d %d", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]);
+    if (n < 5) return 0;
+    s.mode = v[0]; s.gain = v[1]; s.hz = v[2]; s.cut = v[3]; s.strength = v[5];
+    s = Clamped(s);
+    return n;
+}
+
+struct ApoNow {
     SoundSettings s;
-    const std::wstring dir = BassConfigDir();
+    bool on = false, old = false;                                // old: from a version with other settings, or without a Device line
+    std::string device;                                          // the output it is for, empty: all
+    bool For(const std::string& guid) const { return on && (device.empty() || _stricmp(device.c_str(), guid.c_str()) == 0); }
+};
+ApoNow ReadApo(const std::wstring& dir) {
+    ApoNow r;
     std::string config, ours;
-    if (dir.empty() || ReadAll(dir + L"\\config.txt", config) || config.find(kBegin) == std::string::npos || ReadAll(dir + L"\\" + kFile, ours)) return s;
+    if (dir.empty() || ReadAll(dir + L"\\config.txt", config)) return r;
+    WithoutBlock(config, &r.on, &r.device);
+    if (!r.on || ReadAll(dir + L"\\" + kFile, ours)) { r.on = false; return r; }
+    r.old = r.device.empty();
     auto after = [&](const char* tag) { const size_t at = ours.find(tag); return at == std::string::npos ? std::wstring() : std::wstring(ours.begin() + (ptrdiff_t)(at + std::strlen(tag)), ours.end()); };
-    if (ParseArgs(after("# Mode: ").c_str(), s)) return s;
+    if (const int n = ParseArgs(after("# Mode: ").c_str(), r.s)) { r.old |= n < 6; return r; }
     int gain = 0, hz = 80, profile = 0, protect = 0;                 // both older kinds of file
     if (swscanf_s(after("# Sound: ").c_str(), L"%d %d %d %d", &gain, &hz, &profile, &protect) == 4 && !profile && gain > 0) {
-        s.mode = SOUND_BASS;
-        s.gain = gain;
-        s.hz = hz;
-        s.protect = protect != 0;
+        r.s.mode = SOUND_BASS;
+        r.s.gain = gain;
+        r.s.hz = hz;
     } else {
-        s.mode = SOUND_STEPS;
+        r.s.mode = SOUND_STEPS;
     }
-    s = Clamped(s);
-    if (old) *old = true;
-    return s;
+    r.s = Clamped(r.s);
+    r.old = true;
+    return r;
 }
 
-int ApplyApo(const SoundSettings& in) {
+// Off leaves a block that is for another output alone.
+int ApplyApo(const std::wstring& dir, const std::string& guid, const SoundSettings& in) {
     const SoundSettings s = Clamped(in);
-    const std::wstring dir = BassConfigDir();
     if (dir.empty()) return BASS_NO_APO;
     const std::wstring config = dir + L"\\config.txt", ours = dir + L"\\" + kFile;
     const std::vector<BassFilter> filters = BassFilters(s);
-    std::string text;
+    std::string text, oldOurs, device;
     DWORD err = ReadAll(config, text);
     if (err && err != ERROR_FILE_NOT_FOUND) return Result(err);       // never overwrite settings that couldn't be read
-    text = PauseSample(WithoutBlock(text), !filters.empty());
+    const std::string before = text;
+    text = WithoutBlock(text, nullptr, &device);
     if (filters.empty()) {
-        if ((err = WriteAll(config, text)) != 0) return Result(err);
+        if (!device.empty() && _stricmp(device.c_str(), guid.c_str()) != 0) return BASS_OK;
+        text = PauseSample(text, false);
+        if (text != before && (err = WriteAll(config, text)) != 0) return Result(err);
         DeleteFileW(ours.c_str());
         return BASS_OK;
     }
+    if (guid.empty()) return BASS_FAILED;
+    text = PauseSample(text, true);
 
     char line[160];
-    std::string body = "# SerbiaWare bass boost. Managed by Rads: change it in the app, not here.\r\n# Mode: ";
-    for (wchar_t c : BassArgs(s)) body += (char)c;
+    std::string body = "# SerbiaWare bass boost. Managed by Rads: change it in the app, not here.\r\n# Mode: " + Narrow(BassArgs(s));
     sprintf_s(line, "\r\nPreamp: %.2f dB\r\n", BassPreamp(s));
     body += line;
     int i = 0;
@@ -260,25 +495,92 @@ int ApplyApo(const SoundSettings& in) {
         sprintf_s(line, "Filter %d: ON %s Fc %.1f Hz Gain %.2f dB Q %.2f\r\n", ++i, f.shelf ? "LSC" : "PK", f.fc, f.gain, f.q);
         body += line;
     }
-    if ((err = WriteAll(ours, body)) != 0) return Result(err);
     if (!text.empty() && text.back() != '\n') text += "\r\n";
-    text += kBegin;
-    text += "\r\n# Turn it off in Rads to remove these lines.\r\nInclude: SerbiaWare Bass.txt\r\n";
-    text += kEnd;
-    text += "\r\n";
-    return Result(WriteAll(config, text));
+    text += std::string(kBegin) + "\r\n# Turn it off in Rads to remove these lines.\r\nDevice: " + guid + "\r\nInclude: SerbiaWare Bass.txt\r\nDevice: all\r\n" + kEnd + "\r\n";
+
+    const bool had = !ReadAll(ours, oldOurs);
+    std::string check;
+    if ((err = WriteAll(ours, body)) != 0) return Result(err);
+    if ((err = WriteAll(config, text)) == 0 && ((err = ReadAll(config, check)) != 0 || check != text)) {
+        if (!err) err = ERROR_WRITE_FAULT;
+        WriteAll(config, before);
+    }
+    if (err) { if (had) WriteAll(ours, oldOurs); else DeleteFileW(ours.c_str()); }
+    return Result(err);
 }
 
+std::wstring DefaultId() { return IdOf(DefaultOutput(Outputs().Get()).Get()); }
+
+std::optional<SoundSettings> g_waiting;                          // wanted, but the output in between couldn't do it
+
+int ApplyTo(const SoundOutput& to, const SoundSettings& s) {
+    switch (to.path) {
+    case SoundPath::Apo:
+        RestoreWindows(SettingsOf(to.id), to.id);                // from before Equalizer APO was attached to it
+        return ApplyApo(BassConfigDir(), GuidOf(to.id), s);
+    case SoundPath::Windows: return ApplyWindows(SettingsOf(to.id), to.id, s);
+    case SoundPath::EffectsOff: return BASS_EFFECTS_OFF;
+    case SoundPath::NotSupported: return to.error ? to.error : BASS_UNSUPPORTED;
+    default: return BASS_NO_OUTPUT;
+    }
+}
+
+// ----------------------------------------------------- the output changes ----
+
+struct Watcher : IMMNotificationClient {
+    HWND hwnd;
+    UINT message;
+    Watcher(HWND h, UINT m) : hwnd(h), message(m) {}
+    STDMETHODIMP QueryInterface(REFIID id, void** p) override {
+        *p = id == __uuidof(IUnknown) || id == __uuidof(IMMNotificationClient) ? this : nullptr;
+        return *p ? S_OK : E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return 2; }         // lives until StopWatchingSound
+    STDMETHODIMP_(ULONG) Release() override { return 1; }
+    STDMETHODIMP OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
+        if (flow == eRender && role == eConsole) PostMessageW(hwnd, message, 0, 0);
+        return S_OK;
+    }
+    STDMETHODIMP OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
+    STDMETHODIMP OnDeviceAdded(LPCWSTR) override { return S_OK; }
+    STDMETHODIMP OnDeviceRemoved(LPCWSTR) override { return S_OK; }
+    STDMETHODIMP OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+};
+Watcher* g_watcher = nullptr;
+IMMDeviceEnumerator* g_watched = nullptr;
+
 } // namespace
+
+void SetSoundDir(const std::wstring& dir) { g_soundDir = dir; }
+
+bool WatchSoundOutput(HWND hwnd, unsigned message) {
+    StopWatchingSound();
+    ComPtr<IMMDeviceEnumerator> all = Outputs();
+    if (!all) return false;
+    g_watcher = new Watcher(hwnd, message);
+    if (FAILED(all->RegisterEndpointNotificationCallback(g_watcher))) { delete g_watcher; g_watcher = nullptr; return false; }
+    g_watched = all.Detach();
+    return true;
+}
+void StopWatchingSound() {
+    if (!g_watched) return;
+    g_watched->UnregisterEndpointNotificationCallback(g_watcher);    // waits for a running call
+    g_watched->Release();
+    delete g_watcher;
+    g_watched = nullptr;
+    g_watcher = nullptr;
+}
 
 std::vector<BassFilter> BassFilters(const SoundSettings& in) {
     const SoundSettings s = Clamped(in);
     std::vector<BassFilter> f;
     if (s.mode == SOUND_BASS && s.gain > 0) f.push_back({ true, s.hz * 1.2, (double)s.gain, 0.7 });
     if (s.mode == SOUND_STEPS) {
-        f.push_back({ true, s.cut * 0.7, -12, 0.7 });   // rumble, wind and engines hide steps
-        f.push_back({ false, 2600, 11, 0.7 });          // where steps are heard best
-        f.push_back({ false, 5800, 6, 1.0 });           // the crack of a headshot
+        const double t = s.strength / 50.0;                                  // 0 light, 1 normal, 2 strong
+        auto at = [t](double light, double normal, double strong) { return t < 1 ? light + (normal - light) * t : normal + (strong - normal) * (t - 1); };
+        f.push_back({ true, s.cut * 0.6, at(-4, -8, -10), 0.7 });            // rumble, wind and engines hide steps
+        f.push_back({ false, 2800, at(3, 6, 8), 0.8 });                      // where steps are heard best
+        f.push_back({ false, 5500, at(1.5, 3, 4), 1.2 });                    // the crack of a headshot
     }
     return f;
 }
@@ -301,12 +603,18 @@ static double BassLevel(const std::vector<BassFilter>& filters, double hz) {
     return total;
 }
 
-double BassPreamp(const SoundSettings& s) {
-    if (!s.protect) return 0;
+// Always enough that no pitch gets louder than it was, so nothing distorts.
+double BassPreamp(const SoundSettings& in) {
+    const SoundSettings s = Clamped(in);
+    thread_local SoundSettings last;                             // the graph asks for every point
+    thread_local double preamp = 0;
+    if (s == last) return preamp;
     const std::vector<BassFilter> f = BassFilters(s);
     double top = 0;
-    for (double hz = 15; hz < 20000; hz *= 1.03) top = std::max(top, BassLevel(f, hz));
-    return -top;
+    if (s.mode == SOUND_STEPS) top = s.strength < 50 ? 3.5 + s.strength * 0.07 : 7 + (s.strength - 50) * 0.05;
+    for (double hz = 1; hz < 23000; hz *= 1.01) top = std::max(top, BassLevel(f, hz) + 0.05);
+    last = s;
+    return preamp = f.empty() ? 0 : -std::ceil(top * 100) / 100;
 }
 
 double SoundLevel(SoundPath path, const SoundSettings& s, double hz) {
@@ -323,26 +631,26 @@ double SoundLevel(SoundPath path, const SoundSettings& s, double hz) {
     }
     return m[last] / 10.0;
 }
-
-// Windows: measured with quiet bursts like steps and headshots, wind and gunfire.
+// Windows: measured with made-up steps, headshots, wind and gunfire, so in a game these are estimates. A headshot counts half on
+// its own and half right after your own shot. Equalizer APO: calculated; it only changes the tone and can't tell loud from quiet.
 StepsEffect StepsLevels(SoundPath path, const SoundSettings& in) {
     const SoundSettings s = Clamped(in);
     if (path == SoundPath::Apo) {
         const double steps = (SoundLevel(path, s, 1500) + SoundLevel(path, s, 2600) + SoundLevel(path, s, 4000)) / 3, mid = SoundLevel(path, s, 400);
-        return { steps, steps, SoundLevel(path, s, 5000), mid, SoundLevel(path, s, 50) };
+        return { steps, 0, SoundLevel(path, s, 5000), mid, SoundLevel(path, s, 50), false };
     }
+    constexpr double measured[3][3] = { { 20, 14, -3 }, { 19, 10, -4 }, { 10, 6, -5 } };      // recovery 1..3: after shots, headshots, gunfire
+    const double* m = measured[RecoveryOf(s.strength) - 1];
     constexpr double hz[] = { 50, 80, 120, 150, 200, 300 }, left[] = { 17, 13.7, 8.6, 4.6, -1.8, -12.8 };
     int i = 0;
     while (i < 4 && s.cut > hz[i + 1]) ++i;
-    return { 20, 20, 14, -3, left[i] + (left[i + 1] - left[i]) * (s.cut - hz[i]) / (hz[i + 1] - hz[i]) };
+    return { 20, m[0], m[1], m[2], left[i] + (left[i + 1] - left[i]) * (s.cut - hz[i]) / (hz[i + 1] - hz[i]) };
 }
 
 SoundOutput ReadSound() {
     SoundOutput o;
     o.apoInstalled = !BassConfigDir().empty();
-    ComPtr<IMMDeviceEnumerator> all;
-    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&all)))) return o;
-    const ComPtr<IMMDevice> d = DefaultOutput(all.Get());
+    const ComPtr<IMMDevice> d = DefaultOutput(Outputs().Get());
     if (!d) return o;
     o.id = IdOf(d.Get());
     ComPtr<IPropertyStore> props;
@@ -353,62 +661,81 @@ SoundOutput ReadSound() {
         PropVariantClear(&v);
     }
     const Loaded fx = LoadedEffects(o.id);
-    const ComPtr<IPropertyStore> user = EffectSettings(d.Get(), STGM_READ);
+    ComPtr<IPropertyStore> user;
+    FxValues values;
+    HRESULT hr = EffectSettings(d.Get(), STGM_READ, user);
     const bool off = fx.off || (user && GetInt(user.Get(), kFxDisabled, 0) != 0);
+    if (SUCCEEDED(hr)) hr = ReadFx(user.Get(), values);
     if (fx.apo) {
         o.path = off ? SoundPath::EffectsOff : SoundPath::Apo;
-        o.now = ReadApo();
-    } else if (fx.windows && user) {
+        const ApoNow apo = ReadApo(BassConfigDir());
+        if (apo.For(GuidOf(o.id))) o.now = apo.s;
+        o.state = o.now.mode == SOUND_STEPS ? SoundState::EqOnly : o.now.mode == SOUND_BASS ? SoundState::Bass : SoundState::Off;
+    } else if (fx.windows && SUCCEEDED(hr)) {
         o.path = off ? SoundPath::EffectsOff : SoundPath::Windows;
-        const int bass = GetInt(user.Get(), kFxBassMode, 0), hz = std::clamp(GetInt(user.Get(), kFxBassHz, 80), 50, 300);
-        if (bass == 2) {
-            const int step = GetInt(user.Get(), kFxBassGain, 2);     // 6 dB is what Windows uses if there is no valid value
-            o.now.mode = SOUND_BASS;
-            o.now.gain = 3 * (step >= 1 && step <= 7 ? step : 2);
-            o.now.hz = hz;
-        } else if (GetInt(user.Get(), kFxLoudness, 0)) {
-            o.now.mode = SOUND_STEPS;
-            if (bass == 1) o.now.cut = hz;
-        }
+        o.state = ReadState(values, o.now);
     } else {
         o.path = SoundPath::NotSupported;
+        o.error = fx.windows ? FxResult(hr) : BASS_UNSUPPORTED;
     }
+    if (off) o.state = SoundState::Off;
     return o;
 }
 
-int ApplySound(const SoundOutput& to, const SoundSettings& in) {
-    if (to.path == SoundPath::Apo) return ApplyApo(in);
-    if (to.path != SoundPath::Windows) return BASS_FAILED;
-    const SoundSettings s = Clamped(in);
-    ComPtr<IMMDeviceEnumerator> all;
-    ComPtr<IMMDevice> d;
-    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&all))) || FAILED(all->GetDevice(to.id.c_str(), &d))) return BASS_FAILED;
-    const ComPtr<IPropertyStore> user = EffectSettings(d.Get(), STGM_READWRITE);
-    if (!user) return BASS_FAILED;
-    const int step = s.mode == SOUND_BASS ? std::clamp((s.gain + 1) / 3, 0, 7) : 0;
-    const bool steps = s.mode == SOUND_STEPS;
-    HRESULT hr = S_OK;
-    auto put = [&](const PROPERTYKEY& k, int v, bool isBool = false) { if (SUCCEEDED(hr) && GetInt(user.Get(), k, -1) != v) hr = SetInt(user.Get(), k, v, isBool); };
-    if (step) put(kFxBassGain, step);
-    if (step || steps) put(kFxBassHz, steps ? s.cut : s.hz);
-    if (steps) put(kFxRecover, 1);
-    put(kFxBassMode, step ? 2 : steps ? 1 : 0);
-    put(kFxLoudness, steps, true);
-    if (SUCCEEDED(hr)) hr = user->Commit();
-    return SUCCEEDED(hr) ? BASS_OK : BASS_FAILED;
+int ApplySound(const SoundOutput& to, const SoundSettings& s) {
+    const std::wstring id = DefaultId();
+    if (id.empty()) return BASS_NO_OUTPUT;
+    g_waiting.reset();
+    if (id == to.id) return ApplyTo(to, s);
+    MoveSound(to.id, {});                                        // the output changed since the page was drawn
+    return ApplyTo(ReadSound(), s);
+}
+
+int MoveSound(const std::wstring& oldId, const SoundSettings& wanted) {
+    const SoundOutput now = ReadSound();
+    if (now.id == oldId) return BASS_OK;
+    std::vector<Saved> all;
+    LoadSaved(all);
+    bool ours = false;
+    const std::string nowId = Narrow(now.id);
+    for (const Saved& s : all) if (s.id != nowId) RestoreWindows(SettingsOf(std::wstring(s.id.begin(), s.id.end())), std::wstring(s.id.begin(), s.id.end()));
+    ours = Find(all, Narrow(oldId)) != nullptr;
+    if (!ours && !oldId.empty()) RestoreWindows(SettingsOf(oldId), oldId, &ours);
+
+    const std::wstring dir = BassConfigDir();
+    const std::string oldGuid = GuidOf(oldId);
+    const ApoNow apo = ReadApo(dir);
+    int cleared = BASS_OK;
+    if (!oldGuid.empty() && LoadedEffects(oldId).apo && apo.For(oldGuid)) {
+        ours = true;
+        if (now.path != SoundPath::Apo || wanted.mode == SOUND_OFF) cleared = ApplyApo(dir, oldGuid, {});
+    }
+
+    if (ours) g_waiting = wanted;
+    if (!g_waiting) return cleared;                              // the old sound was the user's own, so there is nothing to bring along
+    const SoundSettings s = *g_waiting;
+    if (s.mode == SOUND_OFF) { g_waiting.reset(); return cleared; }
+    const int code = ApplyTo(now, s);
+    if (code == BASS_OK) g_waiting.reset();
+    return code ? code : cleared;
 }
 
 void UpdateOldBass() {
-    bool old = false;
-    const SoundSettings s = ReadApo(&old);
-    if (old) ApplyApo(s);
-
+    const ComPtr<IMMDevice> d = DefaultOutput(Outputs().Get());
+    const std::wstring id = IdOf(d.Get());
+    if (id.empty()) return;
+    if (LoadedEffects(id).apo) {
+        const std::wstring dir = BassConfigDir();
+        const ApoNow apo = ReadApo(dir);
+        if (apo.old && apo.For(GuidOf(id))) ApplyApo(dir, GuidOf(id), apo.s);
+        return;
+    }
     // Bass and louder steps at once, which one version allowed: they cancel out, and steps are what matters.
-    ComPtr<IMMDeviceEnumerator> all;
-    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&all)))) return;
-    const ComPtr<IMMDevice> d = DefaultOutput(all.Get());
-    const ComPtr<IPropertyStore> user = EffectSettings(d.Get(), STGM_READ);
-    if (!user || GetInt(user.Get(), kFxBassMode, 0) != 2 || !GetInt(user.Get(), kFxLoudness, 0)) return;
+    ComPtr<IPropertyStore> user;
+    FxValues v;
+    std::vector<Saved> all;
+    if (FAILED(EffectSettings(d.Get(), STGM_READ, user)) || FAILED(ReadFx(user.Get(), v)) || LoadSaved(all)) return;
+    if (Num(v, FX_MODE) != 2 || !Num(v, FX_LOUD) || !(Find(all, Narrow(id)) || LooksOurs(v))) return;
     SoundOutput o = ReadSound();
     o.now.mode = SOUND_STEPS;
     if (o.path == SoundPath::Windows) ApplySound(o, o.now);
@@ -425,10 +752,21 @@ std::wstring BassConfigDir() {
 
 std::wstring BassArgs(const SoundSettings& in) {
     const SoundSettings s = Clamped(in);
-    return std::to_wstring(s.mode) + L" " + std::to_wstring(s.gain) + L" " + std::to_wstring(s.hz) + L" " + std::to_wstring(s.cut) + L" " + std::to_wstring((int)s.protect);
+    std::wstring r;
+    for (int v : { s.mode, s.gain, s.hz, s.cut, (int)s.protect, s.strength }) r += (r.empty() ? L"" : L" ") + std::to_wstring(v);
+    return r;
 }
+std::wstring BassArgs(const SoundSettings& s, const std::wstring& outputId) { return BassArgs(s) + L" " + outputId; }
 
 int BassApplyArgs(const std::wstring& args) {
     SoundSettings s;
-    return ParseArgs(args.c_str(), s) ? ApplyApo(s) : 2;
+    if (!ParseArgs(args.c_str(), s)) return 2;
+    const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+    const std::wstring id = GuidOf(args).empty() ? DefaultId() : args;
+    if (!LoadedEffects(id).apo) s.mode = SOUND_OFF;              // the sound moved away from Equalizer APO
+    const std::wstring dir = BassConfigDir();
+    const std::string guid = GuidOf(id), had = ReadApo(dir).device;
+    const int code = ApplyApo(dir, s.mode || had.empty() ? guid : had, s);
+    if (com) CoUninitialize();
+    return code;
 }
