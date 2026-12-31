@@ -55,6 +55,7 @@ Because Microsoft is one of the five, Microsoft Defender may block or remove Rad
 antivirus off for it: read the source, build it yourself, or wait for a version that isn't flagged.
 
 <img src="docs/virustotal-1.0.0.jpg" width="360" alt="VirusTotal: 5 of 66 scanners flagged Rads.exe"> <img src="docs/virustotal-1.0.0-warnings.jpg" width="360" alt="The five scanners and what they say">
+
 **Check it yourself**
 
 Each release lists the SHA-256 of its files. Compare it with your download:
