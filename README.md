@@ -25,26 +25,30 @@ the NVIDIA Control Panel); below 50% desaturates through the software filter.
 ## Pages
 
 The menu has Home, Color, Overlay (Crosshair, FPS), Games (Configs, Resolution), Rust (Holosight, Graphics), Sound,
-Hardware (Lights, Fans), Optimize (Speed, Look, Windhawk) and Settings (General, Look).
+Hardware (Lights, Fans), Optimize (Speed, Look, Windhawk) and Settings (General, Look, Hotkeys). `Ctrl+K` searches everything,
+and the whole window works with the keyboard. It opens on the page you left.
 
-* **Home** (opens here): the big **Power** circle turns everything on or off: colors, crosshair
+* **Home**: the big **Power** circle turns everything on or off: colors, crosshair
   and game configs. When on it stays on everywhere: on the desktop, in other programs, with the
   window closed to the tray, and even after you exit the app. Below it you pick the active color
   profile and get quick toggles for the crosshair, game configs and current resolution.
 * **Color**: brightness, contrast, gamma, shadow boost, vibrance, saturation, hue, temperature and
   RGB gains for the selected profile, plus the profile list (right-click a profile to duplicate or
   delete it). Starter profiles: Competitive FPS, Vivid, Cinematic, Night (low blue).
-* **FPS counter**: the frame rate (and 1% low) of the program in front, on any graphics card, from Windows' own frame
+* **FPS counter**: the frame rate (and 1% low, and a line of frame times) of the program in front, on any graphics card, from Windows' own frame
   events. Needs administrator permission, or membership of "Performance Log Users".
 * **Rust > Graphics**: light, potato and ultra potato levels, written to Rust's `client.cfg` while Rust is closed.
   *My settings* restores the values from before the first change.
 * **Crosshair**: five styles (cross, cross + dot, dot, circle, T), color, length, gap, thickness,
-  dot size, outline and opacity, with a live preview. It can be limited to games that have a config.
+  dot size, outline and opacity, with a live preview, four ready-made ones and short codes to share (`RADS1-…`). It can be
+  limited to games that have a config, and hidden while the right mouse button is held. In a game that has a config it sits in
+  the middle of the game's window, otherwise in the middle of the screen.
 * **Game configs**: add a game's `.exe` (browse, or pick it from running programs) and choose what
   changes while that game is focused: color profile, crosshair (default / on / off) and resolution.
   Everything switches back when you Alt-Tab out.
 * **Resolution**: switch display modes (resolution + refresh rate), or try a custom/stretched one.
-  A new mode must be confirmed within 15 seconds or it reverts by itself.
+  A new mode must be confirmed within 15 seconds or it reverts by itself. The original colors and resolution are noted in the
+  settings file, so they also come back after a crash.
 * **Hardware ▸ Fans**: live RPM and an automatic/manual speed per fan, plus presets for all fans.
   Independent of Power, and off each time the app starts; chosen speeds are remembered.
   * Motherboard fans need administrator rights and the [PawnIO](https://pawnio.eu) driver. The first
@@ -82,27 +86,32 @@ Hardware (Lights, Fans), Optimize (Speed, Look, Windhawk) and Settings (General,
     behind the sight change too. Windows 10 2004 or newer, SDR only. Recordings keep Rust's own color.
   * With that switch off, `ColorEngine::SetHolo` adds a matrix to the full-screen Windows color filter instead. Nothing
     is drawn or read then, but everything in the reticle's color changes.
-  * Either runs only while Rust (`rustclient.exe`) is in front, if you like only while the right mouse button is down.
+  * Either runs only while Power is on and Rust (`rustclient.exe`) is in front, if you like only while the right mouse button is
+    down. The page shows why it can't run, and what it costs per frame, measured on your PC.
     Nothing is injected into, read from or sent to the game. The ring finder and the neural network used before are kept
     in `tools/old-holo-finder` and `tools/old-holo-model`; the app doesn't use them.
 * **Sound** (`Bass.cpp`): *Footsteps & headshots* or *Bass boost*, never both, because more bass lowers everything else by up
   to 20 dB, steps included. It works on the output Windows plays on, in one of two ways:
   * **Windows' own effects** (Windows 11, nothing to install): writes the user part of the output's effect settings
     (`IAudioSystemEffectsPropertyStore`), which Windows keeps per output. Footsteps & headshots is loudness equalization
-    with the fastest recovery (1) plus the bass cut. Measured: quiet steps +20 dB, a headshot right after a shot +12, gunfire -3.
+    plus the bass cut; *Strength* sets the recovery (Light 3, Normal 2, Strong 1). Measured with made-up sounds for Strong: quiet
+    steps +20 dB, a headshot right after a shot +12, gunfire -3. Your own values are saved first (`Sound before Rads.txt` in the settings
+    folder) and put back by *Off*. When Windows switches to another output, the setting moves along and the old one is restored.
     Bass works in steps of 3 dB up to 21, because a higher number falls back to 6.
   * [Equalizer APO](https://sourceforge.net/projects/equalizerapo/), if it is attached to that output: filters in
-    `SerbiaWare Bass.txt` with an include in `config.txt`. Off removes both.* **Optimize**: Windows tweaks inspired by [WinUtil](https://github.com/ChrisTitusTech/winutil) (MIT).
+    `SerbiaWare Bass.txt` with an include in `config.txt`. Off removes both. It only changes the tone, so quiet sounds don't come back faster after gunfire.
+* **Optimize**: Windows tweaks inspired by [WinUtil](https://github.com/ChrisTitusTech/winutil) (MIT).
   * **Speed** and **Look** are switches for gaming, privacy, taskbar and Explorer settings.
     The values that were there before are saved under `Software\SerbiaWare\Tweaks` in the registry,
     so switching one off restores them. Machine-wide ones ask for administrator permission. There are
-    also buttons for a restore point and for deleting temp files unused for two days. WinUtil's
+    also buttons to undo everything, for a restore point, and for deleting temp files whose dates are all over two days old. WinUtil's
     riskier tweaks (removing Edge or OneDrive, BitLocker, Defender, IPv6) are left out.
   * **Windhawk** is a guide to [Windhawk](https://windhawk.net), a separate free program for changing the taskbar,
     Start menu and more, with buttons that open it or its website. The app doesn't include, install or control it.
-* **Settings**: *General* (start with Windows, display selection, gamma-range unlock, reset, profiles folder)
-  and *Look* (three themes: Rads, Reactor and Hazmat, the animations and the startup sound). A theme is one line in `src\Themes.h`.
-  Animations also stop when Windows' own *Animation effects* setting is off.
+* **Settings**: *General* (start with Windows, display selection, gamma-range unlock, reset, settings folder, export and import),
+  *Look* (three themes: Rads, Reactor and Hazmat, the animations and the startup sound) and *Hotkeys*. A theme is one line in
+  `src\Themes.h`. Animations follow only Rads' own switch, not Windows' *Animation effects*.
+
 After a full **Exit** with Power on, the gamma-ramp settings and driver vibrance stay applied.
 The software filter (saturation, hue, and vibrance without a driver API), the crosshair and game
 configs need the app running, so keep it in the tray, ideally with **Start with Windows** on.
@@ -125,6 +134,8 @@ Only resolutions your driver lists can be used; to add one (for example 1440×10
 first in AMD Software (*Display ▸ Custom Resolutions*) or NVIDIA Control Panel.
 
 ## Hotkeys
+
+These can be changed or turned off under *Settings ▸ Hotkeys*.
 
 * `Ctrl+Alt+V`: power on / off
 * `Ctrl+Alt+X`: crosshair on / off
@@ -151,7 +162,7 @@ You can also build with CMake (`CMakeLists.txt` is included).
 ## Notes
 
 * **Strong settings rejected?** Windows limits how far gamma ramps may move. Use
-  *Settings ▸ Unlock full gamma range* (sets `GdiIcmGammaRange = 256`, needs admin and a sign-out).
+  *Settings ▸ Fix colors ▸ allow stronger colors* (sets `GdiIcmGammaRange = 256`, needs admin and a sign-out).
 * **HDR on:** Windows ignores gamma ramps in HDR mode. Vibrance and the saturation filter still work.
 * **AMD:** vibrance uses ADLX (`amdadlx64.dll`, current drivers) and falls back to the older ADL.
   If Settings says "software filter" on an AMD card, update the graphics driver: when two AMD
