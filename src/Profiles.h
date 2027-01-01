@@ -97,6 +97,16 @@ struct HoloSettings {
     bool wholeScreen = false;         // change that color everywhere with Windows' color filter, not only on the holo
 };
 
+// Rust page: a circle in the middle of the game that shows it bigger, see Zoom.h.
+struct ZoomSettings {
+    bool enabled = false;
+    int zoom = 30;                    // 15..120, in tenths: 30 = 3x
+    int size = 35;                    // 10..95, % of the game's height
+    unsigned key = 5;                 // virtual key or mouse button: VK_XBUTTON1, a button at the side of the mouse
+    bool hold = true;                 // only while the key is down; otherwise it switches
+    bool operator==(const ZoomSettings&) const = default;
+};
+
 // The frame rate shown over the program in front, see Fps.h.
 struct FpsSettings {
     bool enabled = false;
@@ -139,6 +149,7 @@ struct AppConfig {
     CrosshairSettings crosshair;
     RgbSettings rgb;
     HoloSettings holo;
+    ZoomSettings zoom;
     FpsSettings fps;
     GfxSettings gfx;
     int selected = 0;
@@ -162,6 +173,7 @@ bool SaveConfig(const AppConfig& cfg, std::wstring* error = nullptr);       // e
 bool ExportConfig(const AppConfig& cfg, const std::wstring& file, std::wstring* error = nullptr);
 bool ImportConfig(AppConfig& cfg, const std::wstring& file, std::wstring* error = nullptr);   // cfg only changes if the whole file is valid
 bool ValidHotkey(const Hotkey& k);                                          // false for keys that would get in the way of typing
+bool ValidZoomKey(unsigned vk);                                             // false for the left button, Esc and the Windows keys
 void SeedDefaults(AppConfig& cfg);
 int  FindGame(const AppConfig& cfg, const std::wstring& exeLower);           // -1 if none
 int  ProfileIndexByName(const AppConfig& cfg, const std::wstring& name);    // -1 if none

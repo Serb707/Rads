@@ -42,6 +42,7 @@ namespace Gdiplus { using std::min; using std::max; }
 #include "Fps.h"
 #include "Holo.h"
 #include "Meter.h"
+#include "Zoom.h"
 #include "RustGfx.h"
 
 #pragma comment(lib, "user32.lib")
@@ -84,7 +85,7 @@ enum : int {
     IDM_TRAY_PROFILE0 = 1100,
 };
 enum : UINT { WM_APP_TRAY = WM_APP + 1, WM_APP_FG, WM_APP_SHOW, WM_APP_RGB, WM_APP_FANS, WM_APP_JOB, WM_APP_EDITS, WM_APP_SOUND };
-enum : UINT_PTR { TIMER_SAVE = 1, TIMER_KEEPALIVE, TIMER_POLL, TIMER_ANIM, TIMER_RES, TIMER_FPS, TIMER_AIM, TIMER_TIP, TIMER_CROSS, TIMER_BASS };
+enum : UINT_PTR { TIMER_SAVE = 1, TIMER_KEEPALIVE, TIMER_POLL, TIMER_ANIM, TIMER_RES, TIMER_FPS, TIMER_AIM, TIMER_TIP, TIMER_CROSS, TIMER_BASS, TIMER_ZOOM };
 enum : int { HK_TOGGLE = 1, HK_CROSS = 2, HK_FPS = 3, HK_PROFILE1 = 11 };
 
 // The colors of the current theme, see Themes.h
@@ -133,7 +134,7 @@ struct Globals {
     FpsMeter fps;
     FpsOverlay fpsOverlay;
     int fpsShown = 0;                                 // the state the FPS page shows
-    bool rustTab = false;                             // Rust page: false = Holosight, true = Graphics
+    int rustTab = 0;                                  // Rust page: 0 = Holosight, 1 = Graphics, 2 = Super zoom
     bool gfxFound = false, gfxRunning = false;        // see RefreshGfx
     RustGraphicsNow gfxNow;
     ULONGLONG gfxChecked = 0;
@@ -164,6 +165,9 @@ struct Globals {
     HoloRemap holo;
     int holoShown = 0;                                // the state the Rust page shows
     bool holoFailed = false;                          // Windows refused the color filter
+    ZoomCircle zoom;
+    bool zoomOn = false, zoomKey = false;             // it is wanted right now; its key was down the last time
+    bool zoomFailed = false;                          // Windows refused it
     std::wstring windhawkExe;      // empty: not installed
     int optTab = 0;
     ULONGLONG optChecked = 0;
@@ -272,7 +276,7 @@ struct Globals {
     std::wstring jobProblem;                          // the last jobResult that was bad news
     bool hdr = false;                                 // of the display the colors are for
     bool crossAim = false;                            // the crosshair is hidden because the right mouse button is down
-    int hotkeyEdit = -1;                              // the hotkey that waits for its new keys, see kHotkeys
+    int hotkeyEdit = -1;                              // the hotkey that waits for its new keys, see kHotkeys and kEditZoom
     unsigned hotkeysTaken = 0;                        // one bit for each that another program has
     std::wstring hotkeyHint;
     bool trayMissing = false;
@@ -617,6 +621,21 @@ void UpdateHolo() {
     }
 }
 
+// Super zoom: looks at its key while Rust is in front. The game still gets the key too.
+void UpdateZoom() {
+    if (g.closing) return;
+    const ZoomSettings& z = g.cfg.zoom;
+    const bool on = g.cfg.enabled && z.enabled && RustFocused() && GetForegroundWindow() == g.fgWnd;
+    if (on) SetTimer(g.hwnd, TIMER_ZOOM, USER_TIMER_MINIMUM, nullptr); else KillTimer(g.hwnd, TIMER_ZOOM);
+    const bool down = on && (GetAsyncKeyState((int)z.key) & 0x8000) != 0;
+    g.zoomOn = on && (z.hold ? down : down && !g.zoomKey ? !g.zoomOn : g.zoomOn);
+    g.zoomKey = down;
+    const ULONGLONG raised = g.zoom.Raised();
+    if (g.zoomOn) g.zoomFailed = !g.zoom.Show(g.fgWnd, z.size, z.zoom); else g.zoom.Hide();
+    g.holo.covered = g.zoom.Visible();
+    if (g.zoom.Raised() != raised) g.overlay.KeepOnTop();    // the crosshair goes over it
+}
+
 // What the Rust page says about it. It is looked at when Rust isn't in front, so the last problem counts too.
 int HoloState() {
     const HoloSettings& h = g.cfg.holo;
@@ -771,6 +790,7 @@ void Sync(bool force = false) {
     UpdateGameResolution();
     UpdateRgb();
     UpdateHolo();
+    UpdateZoom();
     UpdateQuiet();
 }
 
@@ -785,12 +805,16 @@ const struct { const wchar_t *name, *text; Hotkey HotkeySettings::*key; int id, 
     { L"Color profiles", L"Each number picks one of the first nine", &HotkeySettings::profiles, HK_PROFILE1, 9 },
 };
 constexpr int kHotkeyCount = (int)std::size(kHotkeys);
+constexpr int kEditZoom = 100;                               // g.hotkeyEdit: the key of Super zoom, which isn't one of these
 
 std::wstring KeyName(unsigned vk) {
     if ((vk >= '0' && vk <= '9') || (vk >= 'A' && vk <= 'Z')) return std::wstring(1, (wchar_t)vk);
     if (vk >= VK_F1 && vk <= VK_F24) return L"F" + std::to_wstring(vk - VK_F1 + 1);
     if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return L"Num " + std::to_wstring(vk - VK_NUMPAD0);
     if (vk == VK_PAUSE) return L"Pause";
+    if (vk == VK_RBUTTON) return L"Right click";
+    if (vk == VK_MBUTTON) return L"Wheel click";
+    if (vk == VK_XBUTTON1 || vk == VK_XBUTTON2) return vk == VK_XBUTTON1 ? L"Mouse button 4" : L"Mouse button 5";
     const bool extended = (vk >= VK_PRIOR && vk <= VK_DELETE) || vk == VK_DIVIDE;          // these share their number with the number pad
     wchar_t b[64] = L"";
     GetKeyNameTextW((LONG)(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) << 16 | (extended ? 1u << 24 : 0u)), b, 64);
@@ -847,6 +871,12 @@ void EditHotkey(int i) {
 
 // A key while a hotkey waits for its new keys. Nothing else reacts to it.
 void CaptureHotkey(unsigned vk) {
+    if (g.hotkeyEdit == kEditZoom) {                         // any one key or mouse button
+        if (vk != VK_ESCAPE && !ValidZoomKey(vk)) return;
+        if (vk != VK_ESCAPE) { g.cfg.zoom.key = vk; ScheduleSave(); }
+        StopHotkeyEdit();
+        return;
+    }
     if (vk == VK_CONTROL || vk == VK_MENU || vk == VK_SHIFT || vk == VK_LWIN || vk == VK_RWIN || vk == VK_CAPITAL || vk == VK_NUMLOCK) return;
     if (vk == VK_ESCAPE) { StopHotkeyEdit(); return; }
     const int at = g.hotkeyEdit;
@@ -878,7 +908,7 @@ void OnForeground() {
     if (!fg) return;
     DWORD pid = 0;
     std::wstring exe = ExeOfWindow(fg, &pid);
-    if (pid == GetCurrentProcessId()) { UpdateHolo(); return; }     // our own window or menu: keep the profile that is applied
+    if (pid == GetCurrentProcessId()) { UpdateHolo(); UpdateZoom(); return; }     // our own window or menu: keep the profile that is applied
 
     if (g.overrideProfile >= 0 && exe != g.overrideExe) g.overrideProfile = -1;
     g.lastExternalExe = exe;
@@ -944,6 +974,7 @@ void ShutdownEngine() {
     done = true;
     g.overlay.Hide();
     g.fpsOverlay.Hide();
+    g.zoom.Close();
     g.holo.Stop();
     LoudAgain(true);
     // The screen and the settings come first: when Windows shuts down, it gives a program only a few seconds.
@@ -1163,7 +1194,8 @@ void ShowAbout() {
         L"Power: " + HotkeyText(0) + L"\n"
         L"Crosshair: " + HotkeyText(1) + L"\n"
         L"FPS counter: " + HotkeyText(2) + L"\n"
-        L"Color profile 1 to 9: " + HotkeyText(3) + L"\n\n"
+        L"Color profile 1 to 9: " + HotkeyText(3) + L"\n"
+        L"Super zoom, only in Rust: " + (g.cfg.zoom.enabled ? KeyName(g.cfg.zoom.key) : std::wstring(L"Off")) + L"\n\n"
         L"In this window:\n"
         L"Ctrl+K: search\n"
         L"Tab, arrows and Enter: use Rads without a mouse\n"
@@ -1641,6 +1673,16 @@ void Row(gp::Graphics& gr, const gp::RectF& r, const std::wstring& title, const 
     AddHit(id, r, std::move(click), tip);
 }
 
+// The box that shows a hotkey and waits for a new one.
+void KeyBox(gp::Graphics& gr, const gp::RectF& b, const std::wstring& keys, bool edit, const wchar_t* ask, bool warn, std::function<void()> click, const wchar_t* tip) {
+    const uint64_t id = Id(L"keys");
+    const float h = Hot(id, b);
+    FillRound(gr, b, 10, Lerp(pal::item, pal::over, h));
+    if (edit) Selected(gr, b, 10);
+    Text(gr, edit ? std::wstring(ask) : keys, g.fSeg.get(), warn ? pal::warn : edit ? pal::text : Lerp(pal::soft, pal::text, h), b, 1);
+    AddHit(id, b, std::move(click), tip);
+}
+
 // Two states of one card: "More" opens the options that are rarely needed.
 void MoreRow(gp::Graphics& gr, const gp::RectF& r, const wchar_t* sub, bool& open) {
     Row(gr, r, L"More options", sub, open ? ROW_OPEN : ROW_CLOSED, false, [&open] { open = !open; Redraw(); });
@@ -1703,6 +1745,7 @@ int SliderChangedKind(int kind) {
     else if (kind == 5) ApplyBass(true);
     else if (kind == 6) { if (g.cfg.gfx.level) g.cfg.gfx.pending = true; }      // applied when the mouse lets go, see TIMER_POLL
     else if (kind == 7) UpdateFps();
+    else if (kind == 8) UpdateZoom();
     ScheduleSave();
     return 0;
 }
@@ -2979,7 +3022,7 @@ void DrawWindhawk(gp::Graphics& gr) {
 
 void RefreshGfx();
 void RustTabs(gp::Graphics& gr, float x) {
-    Tabs(gr, x, { L"Holosight", L"Graphics" }, g.rustTab, [](int i) { g.rustTab = i == 1; g.jobResult.clear(); if (g.rustTab) RefreshGfx(); });
+    Tabs(gr, x, { L"Holosight", L"Graphics", L"Super zoom" }, g.rustTab, [](int i) { StopHotkeyEdit(); g.rustTab = i; g.jobResult.clear(); if (i == 1) RefreshGfx(); });
 }
 
 void HoloChanged() { g.holo.ClearProblem(); UpdateCrosshair(); UpdateHolo(); Redraw(); ScheduleSave(); }
@@ -3066,6 +3109,72 @@ void DrawRust(gp::Graphics& gr) {
         text += b;
     }
     Status(gr, sc, off || bad || clash ? pal::warn : h.enabled ? pal::on : pal::faint, head, text);
+    Footer(gr);
+}
+
+void ToggleZoom() { g.cfg.zoom.enabled = !g.cfg.zoom.enabled; g.zoomFailed = false; UpdateZoom(); Redraw(); ScheduleSave(); }
+
+void DrawZoom(gp::Graphics& gr) {
+    ZoomSettings& z = g.cfg.zoom;
+    RustTabs(gr, PageTitle(gr, L"Rust", L"Zooms in on the middle of your screen."));
+    TopSwitch(gr, L"Zoom", z.enabled, [] { ToggleZoom(); }, L"Shows the middle of Rust bigger, in a circle on top. Nothing goes into the game.");
+
+    const gp::RectF p(kLX, 100, kCW, std::round(kCW * 9 / 16));
+    BeginBlock(gr, p);
+    if (Seen(p)) {                                           // the circle and the zoom as they will be, on a small screen
+        auto scene = [&](float k) {
+            const float cx = p.X + p.Width / 2, cy = p.Y + p.Height / 2;
+            DrawPreviewScene(gr, gp::RectF(cx - p.Width * k / 2, cy - p.Height * k / 2, p.Width * k, p.Height * k), k > 1 ? 0.0f : 16.0f);
+            const gp::SolidBrush trunk(gp::Color(255, 74, 54, 40));
+            gr.FillRectangle(&trunk, cx - 0.8f * k, cy, 1.6f * k, 11 * k);
+            Dot(gr, cx, cy - 2 * k, 6 * k, gp::Color(255, 70, 104, 62));
+            Dot(gr, cx, cy - k, 1.3f * k, gp::Color(255, 196, 64, 52));
+        };
+        const gp::GraphicsState st = gr.Save();
+        gp::GraphicsPath edge, circle;
+        RoundPath(edge, p, 16);
+        gr.SetClip(&edge, gp::CombineModeIntersect);
+        scene(1);
+        const float d = p.Height * z.size / 100;
+        const gp::RectF c(p.X + (p.Width - d) / 2, p.Y + (p.Height - d) / 2, d, d);
+        const gp::GraphicsState in = gr.Save();
+        circle.AddEllipse(c);
+        gr.SetClip(&circle, gp::CombineModeIntersect);
+        scene(z.zoom / 10.0f);
+        gr.Restore(in);
+        gp::Pen rim(gp::Color(230, 0, 0, 0), 2);
+        gr.DrawEllipse(&rim, c);
+        gr.Restore(st);
+    }
+
+    const gp::RectF sc(kLX, p.GetBottom() + kGap, kCW, 16 + 2 * kSliderH + 4);
+    CardFrame(gr, sc, nullptr);
+    Slider(gr, sc.X + kPad, sc.GetRight() - kPad, sc.Y + 16, L"Zoom strength", &z.zoom, 15, 120, ZoomSettings{}.zoom,
+           std::to_wstring(z.zoom / 10) + (z.zoom % 10 ? L"." + std::to_wstring(z.zoom % 10) : L"") + L"\u00D7", 8, L"The more it zooms, the blurrier it gets, because Rust doesn't draw more detail for it.");
+    Slider(gr, sc.X + kPad, sc.GetRight() - kPad, sc.Y + 16 + kSliderH, L"Circle size", &z.size, 10, 95, ZoomSettings{}.size, std::to_wstring(z.size) + L"%", 8,
+           L"How much of your screen's height the circle fills.");
+
+    const gp::RectF kc(kRX, 100, kCW, 16 + 2 * kRow);
+    CardFrame(gr, kc, nullptr);
+    const gp::RectF kr(kc.X + 8, kc.Y + 8, kc.Width - 16, kRow);
+    RowText(gr, kr, L"Zoom key", L"Any key or mouse button", 172);
+    KeyBox(gr, gp::RectF(kr.GetRight() - 160, kr.Y + 8, 148, kControl), KeyName(z.key), g.hotkeyEdit == kEditZoom, L"Press it now", false, [] { EditHotkey(kEditZoom); },
+           L"Click it, then press a key or a mouse button. Esc keeps the old one. Rust gets the key too, so pick one you don't use there.");
+    Row(gr, gp::RectF(kr.X, kr.GetBottom(), kr.Width, kRow), L"Hold to zoom", L"Off: press once to zoom, again to stop", ROW_SWITCH, z.hold,
+        [] { g.cfg.zoom.hold = !g.cfg.zoom.hold; UpdateZoom(); Redraw(); ScheduleSave(); });
+
+    const gp::RectF st(kRX, kc.GetBottom() + kGap, kCW, sc.GetBottom() - kc.GetBottom() - kGap);
+    CardFrame(gr, st, nullptr);
+    const bool off = z.enabled && !g.cfg.enabled, bad = z.enabled && g.zoomFailed;
+    std::wstring head = L"Off", text = L"Turn it on with the switch at the top. It only works while Rust is in front.";
+    if (off) { head = L"Power is off"; text = L"Turn Power on with the button at the top right, then the zoom works too."; }
+    else if (bad) { head = L"Windows refused it"; text = L"Set Rust to borderless window and try again."; }
+    else if (z.enabled) {
+        head = L"On, starts with Rust";
+        text = (z.hold ? L"Hold " + KeyName(z.key) + L" in Rust to zoom in." : L"Press " + KeyName(z.key) + L" in Rust to zoom in, and again to stop.") + L" Rust has to be in borderless window.";
+        if (g.cfg.holo.enabled && !g.cfg.holo.wholeScreen) text += L"\n\nInside the circle, the holo keeps the color it has in Rust.";
+    }
+    Status(gr, st, off || bad ? pal::warn : z.enabled ? pal::on : pal::faint, head, text);
     Footer(gr);
 }
 
@@ -3578,12 +3687,7 @@ void DrawHotkeys(gp::Graphics& gr) {
         const bool edit = g.hotkeyEdit == i, taken = !edit && (g.hotkeysTaken >> i & 1);
         if (i) Divider(gr, c.X + kPad, c.GetRight() - kPad, r.Y);
         RowText(gr, r, kHotkeys[i].name, taken ? L"Another program has these keys, so pick others" : kHotkeys[i].text, 224);
-        const uint64_t id = Id(L"keys");
-        const float h = Hot(id, b);
-        FillRound(gr, b, 10, Lerp(pal::item, pal::over, h));
-        if (edit) Selected(gr, b, 10);
-        Text(gr, edit ? std::wstring(L"Press the new keys") : HotkeyText(i), g.fSeg.get(), taken ? pal::warn : edit ? pal::text : Lerp(pal::soft, pal::text, h), b, 1);
-        AddHit(id, b, [i] { EditHotkey(i); }, L"Click it, then press the new keys. Backspace turns it off, Esc keeps it.");
+        KeyBox(gr, b, HotkeyText(i), edit, L"Press the new keys", taken, [i] { EditHotkey(i); }, L"Click it, then press the new keys. Backspace turns it off, Esc keeps it.");
     }
     if (!(g.cfg.hotkeys == HotkeySettings{}))
         Button(gr, gp::RectF(kX1 - 200, c.GetBottom() + kGap, 200, kControl), L"Use the usual ones", [] { g.cfg.hotkeys = HotkeySettings{}; RegisterHotkeys(); ScheduleSave(); Redraw(); });
@@ -3687,8 +3791,9 @@ std::vector<Found> SearchResults() {
         { L"FPS counter", L"Page", L"overlay frames 1% low", -1, [] { GoTo(P_FPS); } },
         { L"Game configs", L"Page", L"games auto-switch exe", -1, [] { GoTo(P_GAMES); } },
         { L"Resolution", L"Page", L"display stretched hz refresh rate custom", -1, [] { GoTo(P_RES); } },
-        { L"Holosight", L"Page", L"rust reticle color holo thickness", -1, [] { GoTo(P_RUST, &g.rustTab, false); } },
-        { L"Rust graphics", L"Page", L"potato fps settings render resolution", -1, [] { GoTo(P_RUST, &g.rustTab, true); } },
+        { L"Holosight", L"Page", L"rust reticle color holo thickness", -1, [] { GoTo(P_RUST, &g.rustTab, 0); } },
+        { L"Rust graphics", L"Page", L"potato fps settings render resolution", -1, [] { GoTo(P_RUST, &g.rustTab, 1); } },
+        { L"Super zoom", L"Page", L"rust magnifier scope circle key", -1, [] { GoTo(P_RUST, &g.rustTab, 2); } },
         { L"Sound", L"Page", L"footsteps headshots bass boost headset", -1, [] { GoTo(P_BASS); } },
         { L"Lights", L"Page", L"hardware rgb led", -1, [] { GoTo(P_RGB, &g.fanTab, false); } },
         { L"Fans", L"Page", L"hardware cooling speed temperature", -1, [] { GoTo(P_RGB, &g.fanTab, true); } },
@@ -3705,6 +3810,7 @@ std::vector<Found> SearchResults() {
         { L"Frame times", L"Switch", L"overlay fps graph stutter", g.cfg.fps.frameTimes, [] { g.cfg.fps.frameTimes = !g.cfg.fps.frameTimes; UpdateFps(); ScheduleSave(); } },
         { L"Auto-switch game configs", L"Switch", L"", g.cfg.autoSwitch, [] { ToggleAutoSwitch(); } },
         { L"Change the holo", L"Switch", L"holosight rust color", g.cfg.holo.enabled, [] { ToggleHolo(); } },
+        { L"Use super zoom", L"Switch", L"rust magnifier", g.cfg.zoom.enabled, [] { ToggleZoom(); } },
         { L"Control my lights", L"Switch", L"rgb led", g.cfg.rgb.enabled, [] { g.cfg.rgb.enabled = !g.cfg.rgb.enabled; RgbChanged(); PollRgb(); } },
         { L"Start with Windows", L"Switch", L"startup", g.startup, [] { ToggleStartup(); } },
         { L"Animations", L"Switch", L"motion", g.cfg.animations, [] { g.cfg.animations = !g.cfg.animations; UpdateMotion(); ScheduleSave(); } },
@@ -3876,7 +3982,7 @@ void DrawAll(gp::Graphics& gr) {
     case P_GAMES: DrawGames(gr); break;
     case P_RES: DrawResolution(gr); break;
     case P_RGB: if (g.fanTab) DrawFans(gr); else DrawRgb(gr); break;
-    case P_RUST: if (g.rustTab) DrawRustGraphics(gr); else DrawRust(gr); break;
+    case P_RUST: if (g.rustTab == 1) DrawRustGraphics(gr); else if (g.rustTab == 2) DrawZoom(gr); else DrawRust(gr); break;
     case P_BASS: DrawBass(gr); break;
     case P_OPTIMIZE:
         if (g.optTab == 0) DrawPerformance(gr);
@@ -4806,7 +4912,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g.dragSlider >= 0) { g.dragSlider = -1; ScheduleSave(); if (g.page == P_BASS) ApplyBass(false); Redraw(); }
         return 0;
 
+    case WM_MBUTTONUP:
+        if (g.hotkeyEdit == kEditZoom) CaptureHotkey(VK_MBUTTON);
+        return 0;
+
+    case WM_XBUTTONUP:
+        if (g.hotkeyEdit == kEditZoom) CaptureHotkey(GET_XBUTTON_WPARAM(wp) == XBUTTON1 ? VK_XBUTTON1 : VK_XBUTTON2);
+        return TRUE;
+
     case WM_RBUTTONUP: {
+        if (g.hotkeyEdit == kEditZoom) { CaptureHotkey(VK_RBUTTON); return 0; }
         if (IntroRunning()) return 0;
         HideTip();
         const float x = GET_X_LPARAM(lp) / g.sc, y = GET_Y_LPARAM(lp) / g.sc - kTop;
@@ -4948,10 +5063,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (const int now = g.fps.Now(); g.page == P_FPS && now != g.fpsShown) { g.fpsShown = now; Redraw(); }
             if (const int now = HoloState(); g.page == P_RUST && !g.rustTab && now != g.holoShown) { g.holoShown = now; Redraw(); }
             if (g.cfg.gfx.pending && g.dragSlider < 0 && !RustRunning()) ApplyGfx();
-            else if (g.page == P_RUST && g.rustTab && g.dragSlider < 0 && UiVisible() && GetTickCount64() - g.gfxChecked > 3000) { RefreshGfx(); Redraw(); }
+            else if (g.page == P_RUST && g.rustTab == 1 && g.dragSlider < 0 && UiVisible() && GetTickCount64() - g.gfxChecked > 3000) { RefreshGfx(); Redraw(); }
         }
         else if (wp == TIMER_FPS) UpdateFps();
         else if (wp == TIMER_AIM) UpdateHolo();
+        else if (wp == TIMER_ZOOM) UpdateZoom();
         else if (wp == TIMER_CROSS) { if (AimHeld() != g.crossAim) UpdateCrosshair(); }
         else if (wp == TIMER_TIP) ShowTip();
         else if (wp == TIMER_BASS) { if (g.page == P_BASS) ApplyBass(false); else KillTimer(hwnd, TIMER_BASS); }

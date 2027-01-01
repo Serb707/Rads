@@ -99,6 +99,8 @@ bool ValidHotkey(const Hotkey& k) {
     return alone || (k.mods & (MOD_ALT | MOD_CONTROL | MOD_WIN)) != 0;
 }
 
+bool ValidZoomKey(unsigned vk) { return vk > VK_LBUTTON && vk < 0xFF && vk != VK_CANCEL && vk != VK_ESCAPE && vk != VK_LWIN && vk != VK_RWIN; }
+
 static Hotkey ReadHotkey(Ini& f, const std::wstring& name, const Hotkey& def) {
     const int mods = ReadInt(f, L"Hotkeys", (name + L"Mods").c_str(), (int)def.mods), key = ReadInt(f, L"Hotkeys", (name + L"Key").c_str(), (int)def.key);
     const Hotkey k{ (unsigned)mods, (unsigned)key };
@@ -248,6 +250,14 @@ static void Parse(Ini& f, AppConfig& cfg) {
     cfg.holo.aimOnly     = ReadInt(f, L"Rust", L"AimOnly", 1) != 0;
     cfg.holo.wholeScreen = ReadInt(f, L"Rust", L"WholeScreen", 0) != 0;
 
+    const ZoomSettings zd;
+    cfg.zoom.enabled = ReadBool(f, L"Zoom", L"Enabled", false);
+    cfg.zoom.zoom    = std::clamp(ReadInt(f, L"Zoom", L"Zoom", zd.zoom), 15, 120);
+    cfg.zoom.size    = std::clamp(ReadInt(f, L"Zoom", L"Size", zd.size), 10, 95);
+    cfg.zoom.hold    = ReadBool(f, L"Zoom", L"Hold", zd.hold);
+    cfg.zoom.key     = (unsigned)ReadInt(f, L"Zoom", L"Key", (int)zd.key);
+    if (!ValidZoomKey(cfg.zoom.key)) cfg.zoom.key = zd.key;
+
 
     const FpsSettings fd;
     cfg.fps.enabled = ReadInt(f, L"FPS", L"Enabled", 0) != 0;
@@ -396,6 +406,12 @@ static std::wstring ToText(const AppConfig& cfg) {
     Line(o, L"Thickness", std::to_wstring(cfg.holo.thick));
     Line(o, L"AimOnly", cfg.holo.aimOnly ? L"1" : L"0");
     Line(o, L"WholeScreen", cfg.holo.wholeScreen ? L"1" : L"0");
+    o += L"\r\n[Zoom]\r\n";
+    Line(o, L"Enabled", cfg.zoom.enabled ? L"1" : L"0");
+    Line(o, L"Zoom", std::to_wstring(cfg.zoom.zoom));
+    Line(o, L"Size", std::to_wstring(cfg.zoom.size));
+    Line(o, L"Key", std::to_wstring(cfg.zoom.key));
+    Line(o, L"Hold", cfg.zoom.hold ? L"1" : L"0");
 
 
     o += L"\r\n[Fans]\r\n";

@@ -38,6 +38,9 @@ GOOD TO KNOW
   the game. Needs borderless Rust, and HDR off for "Only the holo". Rust's makers haven't
   approved it: using it online is your own call. Does it lag? Limit your FPS in Rust, so the graphics
   card isn't completely busy.
+* Rust tab, Super zoom: hold a key (side button of the mouse, you can change it) to see the middle of the screen
+  bigger in a circle. Needs borderless Rust. Nothing is injected, but Rust's makers haven't approved it either:
+  using it online is your own call.
 * Sound: Footsteps & headshots makes quiet sounds much louder and holds gunfire back. Start with your
   volume low, and turn it off for music and calls. Bass boost is for music: it hides footsteps. On
   Windows 11 there is nothing to install. Both stay on when this app is closed; choose Off to stop. They follow you when you switch to another headset.

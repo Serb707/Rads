@@ -358,7 +358,7 @@ void HoloRemap::Run() {
         }
         // The sight takes a moment to go down after the button is let go.
         if (GetAsyncKeyState(VK_RBUTTON) & 0x8000) aimed = GetTickCount64();
-        if (aimOnly && (!aimed || GetTickCount64() - aimed > 350)) { restForAim(); continue; }
+        if (covered || (aimOnly && (!aimed || GetTickCount64() - aimed > 350))) { restForAim(); continue; }
 
         double t0 = 0;                  // when the picture was there
         const Screen::Result got = screen.Take(a, look, fresh, t0);

@@ -29,6 +29,7 @@ public:
     State Problem() const { return (State)problem_.load(); }
     void ClearProblem() { if (problem_ != OldWindows) problem_ = Off; }
     Cost Measured();
+    std::atomic<bool> covered = false; // something of ours lies over the middle, so the holo takes a break
     Stats Timing() { std::lock_guard l(lock_); return stats_; }
 
 private:

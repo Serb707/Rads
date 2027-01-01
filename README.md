@@ -83,7 +83,7 @@ the NVIDIA Control Panel); below 50% desaturates through the software filter.
 
 ## Pages
 
-The menu has Home, Color, Overlay (Crosshair, FPS), Games (Configs, Resolution), Rust (Holosight, Graphics), Sound,
+The menu has Home, Color, Overlay (Crosshair, FPS), Games (Configs, Resolution), Rust (Holosight, Graphics, Super zoom), Sound,
 Hardware (Lights, Fans), Optimize (Speed, Look, Windhawk) and Settings (General, Look, Hotkeys). `Ctrl+K` searches everything,
 and the whole window works with the keyboard. It opens on the page you left.
 
@@ -98,6 +98,10 @@ and the whole window works with the keyboard. It opens on the page you left.
   events. Needs administrator permission, or membership of "Performance Log Users".
 * **Rust > Graphics**: light, potato and ultra potato levels, written to Rust's `client.cfg` while Rust is closed.
   *My settings* restores the values from before the first change.
+* **Rust > Super zoom** (`Zoom.cpp`): a circle in the middle of the screen that shows Rust 1.5 to 12 times bigger while you hold a key or mouse button
+  (or press it once). The key, the zoom and the size of the circle can be changed. Windows draws the picture itself, live from the game's
+  window, like the previews of the taskbar (a DWM thumbnail), so there is no screen capture and nothing goes into the game. Needs borderless Rust. It only enlarges
+  the finished picture, so strong zoom is blurry. Inside the circle the holo keeps Rust's own color, unless the whole screen's color is changed.
 * **Crosshair**: five styles (cross, cross + dot, dot, circle, T), color, length, gap, thickness,
   dot size, outline and opacity, with a live preview, four ready-made ones and short codes to share (`RADS1-…`). It can be
   limited to games that have a config, and hidden while the right mouse button is held. In a game that has a config it sits in
@@ -207,6 +211,8 @@ These can be changed or turned off under *Settings ▸ Hotkeys*.
 * `Ctrl+Alt+X`: crosshair on / off
 * `Ctrl+Alt+F`: FPS counter on / off
 * `Ctrl+Alt+1` … `9`: force color profile 1–9 until you switch to another program
+
+Super zoom has its own key, on its page. It is only looked at while Rust is in front, and Rust gets it too.
 
 Closing the window keeps the app in the tray. Use **Settings ▸ Exit** or the tray icon's **Exit** to quit.
 
