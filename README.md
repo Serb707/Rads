@@ -100,7 +100,7 @@ and the whole window works with the keyboard. It opens on the page you left.
   *My settings* restores the values from before the first change.
 * **Rust > Super zoom** (`Zoom.cpp`): a circle in the middle of the screen that shows Rust 1.5 to 12 times bigger while you hold a key or mouse button
   (or press it once). The key, the zoom and the size of the circle can be changed. Windows draws the picture itself, live from the game's
-  window, like the previews of the taskbar (a DWM thumbnail), so there is no screen capture and nothing goes into the game. Needs borderless Rust. It only enlarges
+  window, like the previews of the taskbar (a DWM thumbnail, from a function Microsoft doesn't document, because only that one can be cut into a circle), so there is no screen capture and nothing goes into the game. Needs borderless Rust. It only enlarges
   the finished picture, so strong zoom is blurry. Inside the circle the holo keeps Rust's own color, unless the whole screen's color is changed.
 * **Crosshair**: five styles (cross, cross + dot, dot, circle, T), color, length, gap, thickness,
   dot size, outline and opacity, with a live preview, four ready-made ones and short codes to share (`RADS1-…`). It can be

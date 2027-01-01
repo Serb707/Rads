@@ -3168,7 +3168,7 @@ void DrawZoom(gp::Graphics& gr) {
     const bool off = z.enabled && !g.cfg.enabled, bad = z.enabled && g.zoomFailed;
     std::wstring head = L"Off", text = L"Turn it on with the switch at the top. It only works while Rust is in front.";
     if (off) { head = L"Power is off"; text = L"Turn Power on with the button at the top right, then the zoom works too."; }
-    else if (bad) { head = L"Windows refused it"; text = L"Set Rust to borderless window and try again."; }
+    else if (bad) { head = L"Windows refused it"; text = L"Set Rust to borderless window and try again. If that doesn't help, update Windows."; }
     else if (z.enabled) {
         head = L"On, starts with Rust";
         text = (z.hold ? L"Hold " + KeyName(z.key) + L" in Rust to zoom in." : L"Press " + KeyName(z.key) + L" in Rust to zoom in, and again to stop.") + L" Rust has to be in borderless window.";

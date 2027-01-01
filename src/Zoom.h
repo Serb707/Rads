@@ -1,8 +1,10 @@
 #pragma once
 #include <windows.h>
+#include <dcomp.h>
+#include <wrl/client.h>
 
 // Super zoom: a round window in the middle of the game that shows the same spot bigger. Windows itself draws the picture, live from
-// the game's window, the way it draws the previews of the taskbar (a DWM thumbnail). So there is no screen capture, nothing
+// the game's window, the way it draws the previews of the taskbar (a DWM thumbnail), and cuts it into a circle. So there is no screen capture, nothing
 // is injected into, read from or sent to the game, and clicks go through it.
 class ZoomCircle {
 public:
@@ -19,8 +21,14 @@ public:
     ULONGLONG Raised() const { return onTop_; }  // when it last went over everything else
 
 private:
+    bool Open();
+    void Cut(int d);
     void DrawRim(int d);
-    HWND hwnd_ = nullptr, rim_ = nullptr;       // rim_: a thin soft ring over the edge, which Windows cuts out without smoothing
+    HWND hwnd_ = nullptr, rim_ = nullptr;       // rim_: a thin soft ring over the edge, so it stands out from the game
+    Microsoft::WRL::ComPtr<IDCompositionDesktopDevice> device_;
+    Microsoft::WRL::ComPtr<IDCompositionTarget> target_;
+    Microsoft::WRL::ComPtr<IDCompositionVisual2> frame_, picture_;
+    Microsoft::WRL::ComPtr<IDCompositionRectangleClip> circle_;
     HANDLE thumb_ = nullptr;
     HWND game_ = nullptr;
     Place at_;
